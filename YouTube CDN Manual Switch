@@ -1,0 +1,683 @@
+// ==UserScript==
+// @name         YouTube CDN Manual Switch
+// @description  Measure YouTube googlevideo CDN speed and manually switch to the fastest node
+// @namespace    http://tampermonkey.net/
+// @version      0.3.0
+// @match        https://www.youtube.com/*
+// @match        https://m.youtube.com/*
+// @match        https://music.youtube.com/*
+// @exclude      https://www.youtube.com/live_chat*
+// @grant        none
+// @run-at       document-start
+// @inject-into  page
+// @license      MIT
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const CFG = {
+    minBytes: 256 * 1024, // 小于该大小的响应不参与测速
+    toast: true,
+    toastMs: 3500,
+    debug: true,
+  };
+
+  const TAG = '[yt-cdn-manual]';
+
+  const log = (...args) => {
+    if (CFG.debug) console.log(TAG, ...args);
+  };
+
+  // =========================================================
+  // Toast 提示
+  // =========================================================
+
+  let toastEl = null;
+  let toastTimer = 0;
+
+  function ensureToast() {
+    if (toastEl) return toastEl;
+
+    toastEl = document.createElement('div');
+
+    toastEl.setAttribute('style', [
+      'position:fixed',
+      'top:16px',
+      'right:16px',
+      'z-index:2147483647',
+      'max-width:360px',
+      'padding:10px 14px',
+      'border-radius:8px',
+      'background:rgba(30,30,30,.92)',
+      'color:#fff',
+      'font:13px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif',
+      'box-shadow:0 4px 14px rgba(0,0,0,.4)',
+      'pointer-events:none',
+      'opacity:0',
+      'transform:translateY(-8px)',
+      'transition:opacity .25s ease,transform .25s ease',
+      'white-space:pre-line',
+      'word-break:break-all',
+    ].join(';'));
+
+    return toastEl;
+  }
+
+  function showToast(message, type = 'info') {
+    if (!CFG.toast) return;
+
+    const render = () => {
+      const el = ensureToast();
+
+      // 全屏时，Toast 必须放入 fullscreenElement 内部才可见
+      const parent = document.fullscreenElement || document.documentElement;
+
+      if (!parent) return;
+
+      if (el.parentNode !== parent) {
+        parent.appendChild(el);
+      }
+
+      el.textContent = message;
+
+      el.style.borderLeft =
+        '4px solid ' + (type === 'warn' ? '#f5a623' : '#3ea6ff');
+
+      // 触发 CSS transition
+      void el.offsetWidth;
+
+      el.style.opacity = '1';
+      el.style.transform = 'translateY(0)';
+
+      clearTimeout(toastTimer);
+
+      toastTimer = setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(-8px)';
+      }, CFG.toastMs);
+    };
+
+    if (document.documentElement) {
+      render();
+    } else {
+      document.addEventListener('DOMContentLoaded', render, { once: true });
+    }
+  }
+
+  // =========================================================
+  // 状态
+  // =========================================================
+
+  const stats = new Map();
+  // node -> { ewma: number, n: number }
+
+  const bad = new Set();
+
+  let forced = null;
+  // 手动指定的节点，例如 sn-abcd1234
+
+  let active = null;
+  // 最近一次实际请求使用的节点
+
+  let lastNodes = [];
+  // 最近一个 googlevideo URL 中可用的节点列表
+
+  let lastPrefix = null;
+  // 例如 r1、r2
+
+  const shortNode = node => {
+    if (!node) return '';
+    return node.replace(/^sn-/, '');
+  };
+
+  // =========================================================
+  // URL 解析
+  // =========================================================
+
+  function inspect(urlString) {
+    let url;
+
+    try {
+      url = new URL(urlString, location.href);
+    } catch {
+      return null;
+    }
+
+    if (!url.hostname.endsWith('.googlevideo.com')) {
+      return null;
+    }
+
+    if (url.pathname !== '/videoplayback') {
+      return null;
+    }
+
+    /*
+     * 匹配：
+     * r1---sn-xxxxx.googlevideo.com
+     * r2---sn-xxxxx.googlevideo.com
+     */
+    const match = url.hostname.match(
+      /^(r+\d+)---(sn-[a-z0-9-]+)\.googlevideo\.com$/i
+    );
+
+    if (!match) {
+      // redirector.googlevideo.com 等 Host 不处理
+      return null;
+    }
+
+    const prefix = match[1];
+    const currentNode = match[2];
+
+    // mn 参数通常包含候选节点，例如：
+    // mn=sn-a, sn-b
+    const mnNodes = (url.searchParams.get('mn') || '')
+      .split(',')
+      .map(item => item.trim())
+      .filter(Boolean);
+
+    const nodes = [
+      ...new Set([
+        currentNode,
+        ...mnNodes,
+      ]),
+    ];
+
+    return {
+      u: url,
+      prefix,
+      node: currentNode,
+      nodes,
+    };
+  }
+
+  // =========================================================
+  // 速度统计
+  // =========================================================
+
+  function onSample(node, mbps) {
+    if (!node || !Number.isFinite(mbps) || mbps <= 0) {
+      return;
+    }
+
+    const old = stats.get(node) || {
+      ewma: mbps,
+      n: 0,
+    };
+
+    // 指数加权移动平均
+    old.ewma = old.n
+      ? old.ewma * 0.6 + mbps * 0.4
+      : mbps;
+
+    old.n++;
+
+    stats.set(node, old);
+
+    log(
+      node,
+      mbps.toFixed(2) + ' Mbps',
+      '(avg ' + old.ewma.toFixed(2) + ' Mbps)'
+    );
+  }
+
+  // =========================================================
+  // 测速：TransformStream 边透传边计数
+  // =========================================================
+
+  function measure(response, startTime, node) {
+    if (!response.body) {
+      return response;
+    }
+
+    let bytes = 0;
+    let output;
+    let transform;
+
+    try {
+      transform = new TransformStream(
+        {
+          transform(chunk, controller) {
+            if (chunk && typeof chunk.byteLength === 'number') {
+              bytes += chunk.byteLength;
+            }
+
+            // 原样传给播放器，不复制数据
+            controller.enqueue(chunk);
+          },
+
+          flush() {
+            try {
+              // 太小的响应不参与测速
+              if (bytes < CFG.minBytes) {
+                return;
+              }
+
+              const seconds =
+                (performance.now() - startTime) / 1000;
+
+              if (seconds <= 0) {
+                return;
+              }
+
+              const mbps =
+                (bytes * 8) / seconds / 1e6;
+
+              onSample(node, mbps);
+            } catch {
+              // 统计错误不能影响视频播放
+            }
+          },
+        },
+
+        undefined,
+
+        // 允许最多预读约 1 MB
+        new ByteLengthQueuingStrategy({
+          highWaterMark: 1 << 20,
+        })
+      );
+
+      output = new Response(transform.readable, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    } catch {
+      // 构造失败时返回原始 Response
+      return response;
+    }
+
+    // 将原始响应流接入 TransformStream
+    response.body
+      .pipeTo(transform.writable)
+      .catch(() => {});
+
+    // 补回 new Response 丢失的一些属性
+    for (const key of ['url', 'redirected', 'type']) {
+      try {
+        Object.defineProperty(output, key, {
+          value: response[key],
+        });
+      } catch {
+        // 忽略只读属性设置失败
+      }
+    }
+
+    return output;
+  }
+
+  // =========================================================
+  // 重建 Request
+  // =========================================================
+
+  async function rebuild(input, init, newUrl) {
+    // fetch(url, init)
+    if (!(input instanceof Request)) {
+      return [newUrl, init];
+    }
+
+    const method = input.method;
+
+    const body =
+      method === 'GET' || method === 'HEAD'
+        ? undefined
+        : await input.clone().arrayBuffer();
+
+    const request = new Request(newUrl, {
+      method,
+      headers: input.headers,
+      body,
+
+      mode: input.mode,
+      credentials: input.credentials,
+      cache: input.cache,
+      redirect: input.redirect,
+      referrer: input.referrer,
+      referrerPolicy: input.referrerPolicy,
+      integrity: input.integrity,
+      keepalive: input.keepalive,
+      signal: input.signal,
+
+      ...init,
+    });
+
+    return [request];
+  }
+
+  // =========================================================
+  // Hook fetch
+  // =========================================================
+
+  const originalFetch = window.fetch;
+
+  window.fetch = new Proxy(originalFetch, {
+    async apply(target, thisArg, args) {
+      const input = args[0];
+
+      const urlString =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input && input.url;
+
+      const info = urlString && inspect(urlString);
+
+      // 非 googlevideo 视频请求直接放行
+      if (!info) {
+        return Reflect.apply(target, thisArg, args);
+      }
+
+      lastNodes = info.nodes;
+      lastPrefix = info.prefix;
+
+      let callArgs = args;
+      let node = info.node;
+      let rewritten = false;
+
+      /*
+       * 如果之前手动指定了节点，并且该节点存在于当前 URL
+       * 的候选节点列表中，则重写 Host。
+       */
+      if (
+        forced &&
+        forced !== info.node &&
+        info.nodes.includes(forced) &&
+        !bad.has(forced)
+      ) {
+        try {
+          info.u.hostname =
+            `${info.prefix}---${forced}.googlevideo.com`;
+
+          callArgs = await rebuild(
+            input,
+            args[1],
+            info.u.href
+          );
+
+          node = forced;
+          rewritten = true;
+        } catch (error) {
+          log('重建 Request 失败，使用原始请求:', error);
+          callArgs = args;
+        }
+      }
+
+      active = node;
+
+      const startTime = performance.now();
+
+      try {
+        const response = await Reflect.apply(
+          target,
+          thisArg,
+          callArgs
+        );
+
+        /*
+         * 手动替换的节点返回 HTTP 错误时，认为该节点不可用。
+         * 自动回退到 YouTube 原始节点，但不会自动选择其他节点。
+         */
+        if (rewritten && response.status >= 400) {
+          throw new Error('HTTP ' + response.status);
+        }
+
+        if (response.ok) {
+          return measure(response, startTime, node);
+        }
+
+        return response;
+      } catch (error) {
+        // AbortError 应保持原行为
+        if (error && error.name === 'AbortError') {
+          throw error;
+        }
+
+        if (rewritten) {
+          log(
+            '手动指定节点失败:',
+            node,
+            String(error),
+            '→ fallback to',
+            info.node
+          );
+
+          showToast(
+            `CDN 节点 ${shortNode(node)} 不可用\n` +
+            `已回退到 ${shortNode(info.node)}`,
+            'warn'
+          );
+
+          bad.add(node);
+
+          // 清除失效的手动节点
+          forced = null;
+          active = info.node;
+
+          return Reflect.apply(
+            target,
+            thisArg,
+            args
+          );
+        }
+
+        throw error;
+      }
+    },
+  });
+
+  // =========================================================
+  // 手动选择功能
+  // =========================================================
+
+  function getFastestNode(nodes = lastNodes) {
+    const candidates = nodes
+      .filter(node => !bad.has(node))
+      .filter(node => {
+        const item = stats.get(node);
+
+        return (
+          item &&
+          item.n > 0 &&
+          Number.isFinite(item.ewma) &&
+          item.ewma > 0
+        );
+      });
+
+    if (!candidates.length) {
+      return null;
+    }
+
+    return candidates.reduce((fastest, node) => {
+      if (!fastest) {
+        return node;
+      }
+
+      const currentSpeed = stats.get(node).ewma;
+      const fastestSpeed = stats.get(fastest).ewma;
+
+      return currentSpeed > fastestSpeed
+        ? node
+        : fastest;
+    }, null);
+  }
+
+  /*
+   * 手动切换到当前测速结果中最快的节点
+   *
+   * 控制台执行：
+   * ytCdnSwitchFastest()
+   */
+  window.ytCdnSwitchFastest = () => {
+    const fastest = getFastestNode(lastNodes);
+
+    if (!fastest) {
+      const message =
+        '暂无可用测速数据，请先播放视频并等待测速完成';
+
+      log(message);
+      showToast(message, 'warn');
+
+      return null;
+    }
+
+    const speed = stats.get(fastest)?.ewma || 0;
+
+    if (fastest === active) {
+      const message =
+        `当前节点已经是测速最快节点：${shortNode(fastest)}\n` +
+        `平均速度约 ${speed.toFixed(1)} Mbps`;
+
+      log(message);
+      showToast(message);
+
+      return {
+        node: fastest,
+        speed,
+        switched: false,
+      };
+    }
+
+    const oldNode = active || lastNodes[0] || 'unknown';
+
+    forced = fastest;
+
+    log(
+      'manual switch:',
+      oldNode,
+      '→',
+      fastest,
+      speed.toFixed(2) + ' Mbps'
+    );
+
+    showToast(
+      `已手动切换到最快 CDN\n` +
+      `${shortNode(oldNode)} → ${shortNode(fastest)}\n` +
+      `平均速度约 ${speed.toFixed(1)} Mbps`
+    );
+
+    return {
+      node: fastest,
+      host: `${lastPrefix || 'r1'}---${fastest}.googlevideo.com`,
+      speed,
+      switched: true,
+    };
+  };
+
+  /*
+   * 手动指定某一个节点
+   *
+   * 控制台执行：
+   * ytCdnUse('sn-xxxxx')
+   */
+  window.ytCdnUse = node => {
+    if (!node || typeof node !== 'string') {
+      console.warn(
+        TAG,
+        '用法：ytCdnUse("sn-xxxxx")'
+      );
+
+      return null;
+    }
+
+    if (!lastNodes.includes(node)) {
+      console.warn(
+        TAG,
+        '该节点不在当前候选列表中：',
+        node
+      );
+
+      console.warn(
+        TAG,
+        '当前候选节点：',
+        lastNodes
+      );
+
+      return null;
+    }
+
+    if (bad.has(node)) {
+      console.warn(
+        TAG,
+        '该节点之前请求失败，暂不使用：',
+        node
+      );
+
+      return null;
+    }
+
+    forced = node;
+
+    const speed = stats.get(node)?.ewma;
+
+    log('manual use:', node);
+
+    showToast(
+      `已指定 CDN 节点\n` +
+      `${shortNode(node)}` +
+      (
+        speed
+          ? `\n平均速度约 ${speed.toFixed(1)} Mbps`
+          : '\n暂无测速数据'
+      )
+    );
+
+    return node;
+  };
+
+  /*
+   * 取消手动指定，恢复使用 YouTube 原始 Host
+   *
+   * 控制台执行：
+   * ytCdnClear()
+   */
+  window.ytCdnClear = () => {
+    forced = null;
+
+    log('manual CDN override cleared');
+    showToast('已取消手动 CDN 节点');
+
+    return true;
+  };
+
+  /*
+   * 查看测速结果
+   *
+   * 控制台执行：
+   * ytCdnStats()
+   */
+  window.ytCdnStats = () => {
+    const result = {};
+
+    for (const [node, item] of stats) {
+      result[node] = {
+        mbps: Number(item.ewma.toFixed(2)),
+        samples: item.n,
+        bad: bad.has(node),
+        host:
+          `${lastPrefix || 'r1'}---${node}.googlevideo.com`,
+      };
+    }
+
+    return {
+      forced,
+      active,
+      lastPrefix,
+      lastNodes,
+      stats: result,
+    };
+  };
+
+  /*
+   * 查看当前候选节点
+   *
+   * 控制台执行：
+   * ytCdnNodes()
+   */
+  window.ytCdnNodes = () => {
+    return [...lastNodes];
+  };
+
+  log('installed');
+})();
