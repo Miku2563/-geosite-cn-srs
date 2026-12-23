@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         B站 CDN 加速 Pro（智能测速 + 多CDN并发 + 流式下载）
+// @name         B站 CDN 加速 Pro（智能测速 + 多CDN并发 + 流式下载
 // @namespace    https://greasyfork.org/
 // @version      2.0.0
 // @description  B站视频智能CDN加速，平滑加权轮询、多CDN并发分块、动态健康评分、失败回退、实时速度、流式下载、首页跳过推荐
@@ -449,34 +449,77 @@
     }
 
     function isMediaHost(hostname) {
-        return /(?:^|\.)bilivideo\.(?:com|cn)$/i
-            .test(hostname);
+        return /(?:^|\.)bilivideo\.(?:com|cn)$/i.test(hostname);
     }
 
     function isMediaURL(value) {
-        const u = value instanceof URL
-            ? value
-            : parseURL(value);
+        const u = value instanceof URL ? value : parseURL(value);
 
-        if (!u) {
+        if (!u) return false;
+        if (u.protocol !== 'https:') return false;
+        if (u.username || u.password) return false;
+
+        const host = u.hostname.toLowerCase();
+
+        // 普通 CDN 和 MCDN
+        const isBiliVideo =
+            /(?:^|\.)bilivideo\.(?:com|cn)$/i.test(host);
+
+        // Mountaintoys 边缘节点
+        const isMountaintoys =
+            /(?:^|\.)edge\.mountaintoys\.cn$/i.test(host);
+
+        if (!isBiliVideo && !isMountaintoys) {
             return false;
         }
 
-        if (u.protocol !== 'https:') {
-            return false;
+        // 识别媒体资源路径
+        return /^\/(?:v1\/resource\/)?upgcxcode\//i.test(u.pathname);
+    }
+    
+     function replaceMediaURL(value, source = '媒体请求') {
+        if (!cfg.enabled || !value) return value;
+
+        const u = parseURL(value);
+
+        if (!u || !isMediaURL(u)) return value;
+
+        const oldHost = u.host;
+        const oldPath = u.pathname;
+        const newHost = targetHost();
+
+        // 强制替换目标域名
+        u.hostname = newHost;
+
+        // 清除原始边缘节点端口
+        u.port = '';
+
+        // 转换边缘节点资源路径
+        if (/^\/v1\/resource\/upgcxcode\//i.test(u.pathname)) {
+            u.pathname = u.pathname.replace(
+                /^\/v1\/resource\//i,
+                '/'
+            );
         }
 
-        if (!isMediaHost(u.hostname)) {
-            return false;
+        if (oldHost !== u.host || oldPath !== u.pathname) {
+            state.rewritten++;
+
+            console.log(
+                '[BCDN] 强制改写媒体地址',
+                {
+                    来源: source,
+                    原始Host: oldHost,
+                    目标Host: u.host,
+                    原始路径: oldPath,
+                    目标路径: u.pathname
+                }
+            );
+
+            refreshUI();
         }
 
-        if (u.username || u.password) {
-            return false;
-        }
-
-        return u.pathname.startsWith(
-            '/upgcxcode/'
-        );
+        return u.href;
     }
 
     function getNodeID(value) {
