@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Bilibili CDN 强制替换 + 自动测速
+// @name         Bilibili CDN 强制替换 + 手动测速
 // @namespace    https://greasyfork.org/
-// @version      1.3.0
-// @description  B站CDN手动锁定、自动测速、PCDN替换、请求统计、节点管理
+// @version      1.6.0
+// @description  B站CDN手动锁定、右键多选节点测速、持续下载测速、异常检测、PCDN替换、轻量悬浮控制面板
 // @author       you
 // @match        *://*.bilibili.com/*
 // @grant        GM_getValue
@@ -20,23 +20,31 @@
     ? unsafeWindow
     : window;
 
-  /* ==================== 配置 ==================== */
+  const VERSION = '1.6.0';
+  const MiB = 1024 * 1024;
 
-  const CONFIG = {
-    testSize: 2 * 1024 * 1024, // 正式测速 2MB
-    testTimeout: 6000,         // 单次测速超时 6 秒
-    preTestSize: 128 * 1024,   // 初筛 128KB
-    preTestTimeout: 3500,      // 初筛超时
-    testConcurrency: 3,        // 初筛最大并发
-    testFinalists: 5,          // 进入正式测速的节点数
-    testRounds: 3,             // 正式测速轮数
-    testInterval: 150,         // 测速间隔
-    cacheTTL: 6 * 60 * 60 * 1000,
-    maxRetry: 3,
+  /* ==================== 默认配置 ==================== */
+
+  const DEFAULTS = {
+    testSize: 2 * MiB,
+    testTimeout: 10000,
+    testRounds: 3,
+    testInterval: 150,
+
     targetDomain: '.bilivideo.com',
     forceHttps: true,
     debug: false,
+
+    bandwidthMbps: 100,
+    durationSec: 3,
+    anomalyDetection: true,
+
+    warmupMs: 1000,
+    maxTestBytes: 64 * MiB,
+    anomalyRatio: 1.30,
   };
+
+  const CONFIG = { ...DEFAULTS };
 
   /* ==================== CDN 节点 ==================== */
 
@@ -57,77 +65,156 @@
     'cn-sccd-fx-01-03':     '成都',
   };
 
+  const HOSTS = Object.keys(SERVERS);
+
   const PCDN_DOMAINS = [
     'mountaintoys.cn',
   ];
 
-  /* ==================== 存储键 ==================== */
+  /* ==================== 存储 ==================== */
 
   const KEY = {
-    HOST: 'bili_cdn_best_host_v3',
-    TIME: 'bili_cdn_best_ts_v3',
-    VARIANT: 'bili_cdn_variant_v3',
     MANUAL: 'bili_cdn_manual_v3',
     ENABLED: 'bili_cdn_enabled_v3',
     PATH: 'bili_cdn_path_v3',
+    CONFIG: 'bili_cdn_ui_config_v1',
+    SELECTED: 'bili_cdn_test_selected_v1',
   };
 
-  /* ==================== 存储 ==================== */
-
   const store = {
-    get(key, fallback) {
+    get(k, d) {
       try {
         if (typeof GM_getValue === 'function') {
-          return GM_getValue(key, fallback);
+          return GM_getValue(k, d);
         }
       } catch (e) {}
 
       try {
-        const value = localStorage.getItem(key);
-
-        return value === null
-          ? fallback
-          : JSON.parse(value);
+        const value = localStorage.getItem(k);
+        return value === null ? d : JSON.parse(value);
       } catch (e) {}
 
-      return fallback;
+      return d;
     },
 
-    set(key, value) {
+    set(k, v) {
       try {
         if (typeof GM_setValue === 'function') {
-          GM_setValue(key, value);
+          GM_setValue(k, v);
           return;
         }
       } catch (e) {}
 
       try {
-        localStorage.setItem(key, JSON.stringify(value));
+        localStorage.setItem(k, JSON.stringify(v));
       } catch (e) {}
     },
   };
 
-  /* ==================== 工具函数 ==================== */
+  /* ==================== UI 设置选项 ==================== */
 
-  function log(...args) {
+  const OPTIONS = {
+    bandwidthMbps: {
+      label: '本地签约带宽',
+      values: [
+        [20, '20 Mbps'],
+        [30, '30 Mbps'],
+        [50, '50 Mbps'],
+        [100, '100 Mbps'],
+        [150, '150 Mbps'],
+        [200, '200 Mbps'],
+        [300, '300 Mbps'],
+        [500, '500 Mbps'],
+        [1000, '1000 Mbps'],
+        [2000, '2000 Mbps'],
+        [2500, '2500 Mbps'],
+      ],
+    },
+
+    durationSec: {
+      label: '测速持续时间',
+      values: [
+        [1, '1 秒'],
+        [2, '2 秒'],
+        [3, '3 秒'],
+        [5, '5 秒'],
+        [8, '8 秒'],
+        [10, '10 秒'],
+      ],
+    },
+
+    testSize: {
+      label: '单次请求大小',
+      values: [
+        [512 * 1024, '512 KB'],
+        [MiB, '1 MB'],
+        [2 * MiB, '2 MB'],
+        [4 * MiB, '4 MB'],
+        [8 * MiB, '8 MB'],
+      ],
+    },
+
+    testRounds: {
+      label: '最少采样轮数',
+      values: [
+        [1, '1 轮'],
+        [2, '2 轮'],
+        [3, '3 轮'],
+        [5, '5 轮'],
+      ],
+    },
+
+    testTimeout: {
+      label: '单次请求超时',
+      values: [
+        [3000, '3 秒'],
+        [5000, '5 秒'],
+        [8000, '8 秒'],
+        [10000, '10 秒'],
+        [15000, '15 秒'],
+      ],
+    },
+  };
+
+  (() => {
+    const saved = store.get(KEY.CONFIG, {}) || {};
+
+    for (const [k, item] of Object.entries(OPTIONS)) {
+      if (item.values.some(([v]) => v === saved[k])) {
+        CONFIG[k] = saved[k];
+      }
+    }
+
+    if (typeof saved.anomalyDetection === 'boolean') {
+      CONFIG.anomalyDetection = saved.anomalyDetection;
+    }
+
+    if (typeof saved.debug === 'boolean') {
+      CONFIG.debug = saved.debug;
+    }
+  })();
+
+  /* ==================== 基础工具 ==================== */
+
+  const log = (...args) =>
     console.log('[BiliCDN]', ...args);
-  }
 
-  function warn(...args) {
+  const warn = (...args) =>
     console.warn('[BiliCDN]', ...args);
-  }
 
   function debug(...args) {
-    if (CONFIG.debug) {
-      console.log('[BiliCDN Debug]', ...args);
-    }
+    if (CONFIG.debug) log(...args);
   }
 
+  const sleep = ms =>
+    new Promise(resolve => setTimeout(resolve, ms));
+
   function validHost(host) {
-    return Object.prototype.hasOwnProperty.call(
-      SERVERS,
-      host
-    );
+    return typeof host === 'string' &&
+      Object.prototype.hasOwnProperty.call(
+        SERVERS,
+        host
+      );
   }
 
   function normalizeHost(host) {
@@ -140,29 +227,57 @@
       .replace(/\.bilivideo\.(com|cn)$/, '');
   }
 
+  function resolveHost(host) {
+    if (/^\d+$/.test(String(host))) {
+      host = HOSTS[Number(host) - 1];
+    }
+
+    host = normalizeHost(host);
+
+    return validHost(host) ? host : '';
+  }
+
+  function anomalyLimit() {
+    return CONFIG.bandwidthMbps *
+      CONFIG.anomalyRatio / 8;
+  }
+
   /* ==================== 运行状态 ==================== */
+
+  const savedManual = store.get(KEY.MANUAL, '');
+  const savedSelected = store.get(KEY.SELECTED, []);
+  const savedPath = store.get(KEY.PATH, 'auto');
 
   const state = {
     enabled: store.get(KEY.ENABLED, true),
 
-    manual: '',
-    bestHost: '',
+    manual: validHost(savedManual)
+      ? savedManual
+      : '',
 
-    variant: 'keep',
-    pathMode: store.get(KEY.PATH, 'auto'),
+    pathMode: ['auto', 'keep', 'strip'].includes(savedPath)
+      ? savedPath
+      : 'auto',
 
-    done: false,
+    selected: new Set(
+      Array.isArray(savedSelected)
+        ? savedSelected.filter(validHost)
+        : []
+    ),
+
     testing: false,
-    attempts: 0,
-
-    cacheTime: 0,
+    generation: 0,
 
     lastUrl: '',
     lastRewritten: '',
 
     results: [],
+    progress: '',
+    downloaded: 0,
 
-    generation: 0,
+    currentTestHost: '',
+    testIndex: 0,
+    testCount: 0,
 
     stats: {
       matched: 0,
@@ -176,71 +291,68 @@
     },
   };
 
-  /* ==================== 缓存初始化 ==================== */
+  const activeControllers = new Set();
 
-  function initCache() {
-    const manual = store.get(KEY.MANUAL, '');
-
-    if (manual && validHost(manual)) {
-      state.manual = manual;
-      state.bestHost = manual;
-      state.done = true;
-
-      log(
-        '🔒 手动锁定节点:',
-        manual,
-        `(${SERVERS[manual]})`
-      );
-
-      return;
-    }
-
-    const host = store.get(KEY.HOST, '');
-    const time = Number(store.get(KEY.TIME, 0));
-    const variant = store.get(KEY.VARIANT, 'keep');
-
-    const age = Date.now() - time;
-
-    if (
-      validHost(host) &&
-      age >= 0 &&
-      age < CONFIG.cacheTTL
-    ) {
-      state.bestHost = host;
-      state.cacheTime = time;
-      state.variant = variant === 'strip'
-        ? 'strip'
-        : 'keep';
-
-      state.done = true;
-
-      log(
-        '📦 使用缓存节点:',
-        host,
-        `(${SERVERS[host]})`
-      );
-
-      return;
-    }
-
-    log('等待媒体请求，准备自动测速');
+  function saveSelected() {
+    store.set(
+      KEY.SELECTED,
+      HOSTS.filter(host => state.selected.has(host))
+    );
   }
 
-  initCache();
+  function getSelected() {
+    return HOSTS.filter(host => state.selected.has(host));
+  }
+
+  function cancelTests() {
+    state.generation++;
+
+    for (const controller of activeControllers) {
+      controller.abort();
+    }
+
+    activeControllers.clear();
+
+    state.testing = false;
+    state.progress = '';
+    state.currentTestHost = '';
+    state.testIndex = 0;
+    state.testCount = 0;
+  }
+
+  function cancelled(generation) {
+    return (
+      generation !== state.generation ||
+      !state.enabled
+    );
+  }
+
+  function clearResults() {
+    if (state.testing) return false;
+
+    state.results = [];
+    state.downloaded = 0;
+    state.progress = '';
+
+    return true;
+  }
+
+  if (state.manual) {
+    log('🔒 手动锁定:', SERVERS[state.manual]);
+  }
 
   /* ==================== 域名分类 ==================== */
 
   function classifyHost(hostname) {
     const host = String(hostname || '').toLowerCase();
 
-    const match =
+    const m =
       /^(.+)\.bilivideo\.(?:com|cn)$/.exec(host);
 
-    if (match) {
-      const labels = match[1].split('.');
+    if (m) {
+      const labels = m[1].split('.');
       const first = labels[0];
 
-      // B站镜像及其他 upos 节点
       if (
         labels.length === 1 &&
         (
@@ -248,26 +360,16 @@
           /^upos-[a-z0-9-]+$/i.test(first)
         )
       ) {
-        return {
-          kind: 'mirror',
-          first,
-        };
+        return { kind: 'mirror', first };
       }
 
-      // B站 mcdn / mcdn1 / mcdn2 等
-      if (
-        labels.some(label => /^mcdn\d*$/i.test(label))
-      ) {
-        return {
-          kind: 'pcdn',
-          first,
-        };
+      if (labels.some(s => /^mcdn\d*$/i.test(s))) {
+        return { kind: 'pcdn', first };
       }
 
       return null;
     }
 
-    // 第三方 PCDN
     for (const domain of PCDN_DOMAINS) {
       if (
         host === domain ||
@@ -283,24 +385,17 @@
     return null;
   }
 
-  /* ==================== URL 解析 ==================== */
-
   function parseUrl(raw) {
     if (!raw) return null;
 
     try {
       const url = new URL(String(raw), location.href);
 
-      if (
-        url.protocol !== 'http:' &&
-        url.protocol !== 'https:'
-      ) {
+      if (!['http:', 'https:'].includes(url.protocol)) {
         return null;
       }
 
-      if (url.username || url.password) {
-        return null;
-      }
+      if (url.username || url.password) return null;
 
       return {
         url,
@@ -326,52 +421,39 @@
 
     const lower = raw.toLowerCase();
 
-    const possible =
-      lower.includes('bilivideo.') ||
-      PCDN_DOMAINS.some(domain => lower.includes(domain));
-
-    if (!possible) return null;
+    if (
+      !lower.includes('bilivideo.') &&
+      !PCDN_DOMAINS.some(d => lower.includes(d))
+    ) {
+      return null;
+    }
 
     const info = parseUrl(raw);
-
     if (!info) return null;
 
     const cls = classifyHost(info.host);
 
-    if (!cls) return null;
-
-    if (!isMediaPath(info.url.pathname)) {
+    if (!cls || !isMediaPath(info.url.pathname)) {
       return null;
     }
 
     return { info, cls };
   }
 
-  /* ==================== 路径处理 ==================== */
+  /* ==================== 路径和替换 ==================== */
 
   function hasResourcePrefix(url) {
     return /^\/v1\/resource\//i.test(url.pathname);
   }
 
   function getVariant(url) {
-    if (!hasResourcePrefix(url)) {
-      return 'keep';
+    if (!hasResourcePrefix(url)) return 'keep';
+
+    if (state.pathMode !== 'auto') {
+      return state.pathMode;
     }
 
-    if (state.pathMode === 'keep') {
-      return 'keep';
-    }
-
-    if (state.pathMode === 'strip') {
-      return 'strip';
-    }
-
-    // 手动模式默认移除 PCDN 路径前缀
-    if (state.manual) {
-      return 'strip';
-    }
-
-    return state.variant;
+    return 'strip';
   }
 
   function variantsFor(info) {
@@ -379,33 +461,19 @@
       return ['keep'];
     }
 
-    if (state.pathMode === 'strip') {
-      return ['strip'];
-    }
-
-    if (state.pathMode === 'keep') {
-      return ['keep'];
-    }
-
-    return ['strip', 'keep'];
+    return state.pathMode === 'auto'
+      ? ['strip', 'keep']
+      : [state.pathMode];
   }
 
-  /* ==================== 构建替换 URL ==================== */
-
   function buildCandidateUrl(origUrl, host, variant) {
-    if (!validHost(host)) {
-      return origUrl.href;
-    }
+    if (!validHost(host)) return origUrl.href;
 
     const url = new URL(origUrl.href);
 
-    if (CONFIG.forceHttps) {
-      url.protocol = 'https:';
-    }
+    if (CONFIG.forceHttps) url.protocol = 'https:';
 
     url.hostname = host + CONFIG.targetDomain;
-
-    // 移除 :8021、:8082 等端口
     url.port = '';
 
     if (variant === 'strip') {
@@ -419,7 +487,8 @@
   }
 
   function rewrite(raw) {
-    if (!state.enabled || !state.bestHost) {
+    // 不再使用测速结果自动替换节点
+    if (!state.enabled || !state.manual) {
       return raw;
     }
 
@@ -427,292 +496,166 @@
 
     if (!h) return raw;
 
-    try {
-      return buildCandidateUrl(
-        h.info.url,
-        state.bestHost,
-        getVariant(h.info.url)
-      );
-    } catch (e) {
-      return raw;
-    }
+    return buildCandidateUrl(
+      h.info.url,
+      state.manual,
+      getVariant(h.info.url)
+    );
   }
-
-  /* ==================== 原始请求接口 ==================== */
 
   const origFetch = W.fetch.bind(W);
   const origOpen = W.XMLHttpRequest.prototype.open;
 
-  /* ==================== 单节点测速 ==================== */
+  /* ==================================================
+     手动持续下载测速
+     ================================================== */
 
-    /* ==================== 测速工具函数 ==================== */
+  function stabilityOf(speeds) {
+    if (speeds.length < 2) return 0;
 
-  function testSleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-  }
+    const avg =
+      speeds.reduce((a, b) => a + b, 0) /
+      speeds.length;
 
-  // 取中位数，减少偶发网络波动影响
-  function median(values) {
-    if (!values.length) return 0;
+    if (!avg) return 0;
 
-    const sorted = [...values].sort((a, b) => a - b);
-    const mid = Math.floor(sorted.length / 2);
+    const variance =
+      speeds.reduce(
+        (sum, n) => sum + (n - avg) ** 2,
+        0
+      ) / speeds.length;
 
-    return sorted.length % 2
-      ? sorted[mid]
-      : (sorted[mid - 1] + sorted[mid]) / 2;
-  }
-
-  // 随机打乱测速顺序，避免固定顺序偏差
-  function shuffleHosts(items) {
-    const result = [...items];
-
-    for (let i = result.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-
-      [result[i], result[j]] = [result[j], result[i]];
-    }
-
-    return result;
-  }
-
-  // 限制测速并发数量
-  async function runLimited(items, concurrency, worker) {
-    const results = new Array(items.length);
-
-    let cursor = 0;
-
-    async function run() {
-      while (cursor < items.length) {
-        const index = cursor++;
-
-        results[index] = await worker(
-          items[index],
-          index
-        );
-      }
-    }
-
-    const count = Math.min(concurrency, items.length);
-
-    await Promise.all(
-      Array.from({ length: count }, () => run())
+    return Math.max(
+      0,
+      Math.min(1, 1 - Math.sqrt(variance) / avg)
     );
-
-    return results;
   }
 
-  /* ==================== 单节点测速 ==================== */
+  /* ---------- 单个 Range 请求 ---------- */
 
-    function testSleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-  }
-
-  // 取中位数，减少偶发网络波动影响
-  function median(values) {
-    if (!values.length) return 0;
-
-    const sorted = [...values].sort((a, b) => a - b);
-    const mid = Math.floor(sorted.length / 2);
-
-    return sorted.length % 2
-      ? sorted[mid]
-      : (sorted[mid - 1] + sorted[mid]) / 2;
-  }
-
-  // 随机打乱测速顺序，避免固定顺序偏差
-  function shuffleHosts(items) {
-    const result = [...items];
-
-    for (let i = result.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-
-      [result[i], result[j]] = [result[j], result[i]];
-    }
-
-    return result;
-  }
-
-  // 限制测速并发数量
-  async function runLimited(items, concurrency, worker) {
-    const results = new Array(items.length);
-
-    let cursor = 0;
-
-    async function run() {
-      while (cursor < items.length) {
-        const index = cursor++;
-
-        results[index] = await worker(
-          items[index],
-          index
-        );
-      }
-    }
-
-    const count = Math.min(concurrency, items.length);
-
-    await Promise.all(
-      Array.from({ length: count }, () => run())
-    );
-
-    return results;
-  }
-
-  /* ==================== 单节点测速 ==================== */
-
-  async function measure(
-    host,
-    origUrl,
-    variant,
-    size = CONFIG.testSize,
-    timeout = CONFIG.testTimeout
+  async function readRange(
+    href,
+    offset,
+    size,
+    timeout,
+    generation
   ) {
-    const href = buildCandidateUrl(
-      origUrl,
-      host,
-      variant
+    if (cancelled(generation)) return null;
+
+    const ctrl = new AbortController();
+
+    activeControllers.add(ctrl);
+
+    const timer = setTimeout(
+      () => ctrl.abort(),
+      timeout
     );
-
-    const controller = new AbortController();
-
-    const timer = setTimeout(() => {
-      controller.abort();
-    }, timeout);
 
     const start = performance.now();
 
-    let received = 0;
-    let firstByteTime = 0;
-    let firstChunkSize = 0;
-    let reader = null;
     let response = null;
+    let reader = null;
+    let bytes = 0;
 
     try {
+      // 使用原始 fetch，不经过播放器请求替换逻辑
       response = await origFetch(href, {
         method: 'GET',
 
         headers: {
-          Range: `bytes=0-${size - 1}`,
+          Range: `bytes=${offset}-${offset + size - 1}`,
         },
 
         cache: 'no-store',
         credentials: 'omit',
-        signal: controller.signal,
+        signal: ctrl.signal,
       });
 
-      if (
-        !response.ok ||
-        ![200, 206].includes(response.status)
-      ) {
+      if (response.status !== 206) {
+        debug('不支持 Range:', response.status);
         return null;
       }
 
-      const contentType =
+      const type =
         response.headers.get('content-type') || '';
 
-      // 排除普通错误页面
-      if (
-        /text\/html|application\/json|text\/plain/i
-          .test(contentType)
-      ) {
+      if (/text\/|application\/json/i.test(type)) {
         return null;
       }
 
-      if (!response.body || !response.body.getReader) {
+      const range =
+        response.headers.get('content-range');
+
+      let total = null;
+
+      // 跨域环境下 Content-Range 可能不可见
+      if (range) {
+        const match =
+          /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(range);
+
+        if (!match) return null;
+
+        const begin = Number(match[1]);
+        const end = Number(match[2]);
+
+        if (
+          begin !== offset ||
+          end < begin ||
+          end >= offset + size
+        ) {
+          return null;
+        }
+
+        if (match[3] !== '*') {
+          total = Number(match[3]);
+        }
+      }
+
+      if (!response.body?.getReader) {
         return null;
       }
 
       reader = response.body.getReader();
 
-      while (received < size) {
+      while (bytes < size) {
         const { done, value } = await reader.read();
 
         if (done) break;
+        if (!value?.byteLength) continue;
 
-        if (!value || !value.byteLength) {
-          continue;
-        }
+        if (cancelled(generation)) return null;
 
-        // 记录收到第一块数据的时间
-        if (!firstByteTime) {
-          firstByteTime = performance.now();
-
-          firstChunkSize = Math.min(
-            value.byteLength,
-            size
-          );
-        }
-
-        received += value.byteLength;
+        bytes += value.byteLength;
+        state.downloaded += value.byteLength;
       }
 
-      const end = performance.now();
+      const elapsed = performance.now() - start;
 
-      received = Math.min(received, size);
-
-      const elapsed = end - start;
-      const ttfb = firstByteTime - start;
-      const transferTime = end - firstByteTime;
-
-      // 排除无效采样
       if (
-        !firstByteTime ||
-        received < Math.min(size, 64 * 1024) ||
+        bytes <= 0 ||
+        bytes > size ||
         elapsed <= 0 ||
         elapsed > timeout
       ) {
         return null;
       }
 
-      // 含连接及响应等待的实际请求平均速度
-      const averageSpeed =
-        received / elapsed / 1000;
-
-      // 排除第一块数据，避免首块数据造成虚高
-      const transferBytes = received - firstChunkSize;
-
-      // 连续传输速度
-      // 数据量或测量时间不足时使用请求平均速度
-      const reliableTransfer =
-        transferBytes >= 256 * 1024 &&
-        transferTime >= 20;
-
-      const downloadSpeed = reliableTransfer
-        ? transferBytes / transferTime / 1000
-        : averageSpeed;
-
-      if (
-        !Number.isFinite(downloadSpeed) ||
-        downloadSpeed <= 0
-      ) {
-        return null;
-      }
-
       return {
-        host,
-        variant,
-        received,
+        bytes,
         elapsed,
-        ttfb,
-        transferTime,
-
-        // MB/s
-        speed: downloadSpeed,
-        averageSpeed,
-
-        reliableTransfer,
-
-        status: response.status,
+        speed: bytes / elapsed / 1000,
+        total,
+        verified: !!range,
       };
 
     } catch (e) {
-      debug('测速失败:', host, e.message);
-
+      debug('Range 请求失败:', e.message);
       return null;
 
     } finally {
       clearTimeout(timer);
+
+      activeControllers.delete(ctrl);
 
       if (reader) {
         reader.cancel().catch(() => {});
@@ -720,510 +663,449 @@
         response.body.cancel().catch(() => {});
       }
 
-      controller.abort();
+      ctrl.abort();
     }
   }
 
-  /* ==================== 稳定性计算 ==================== */
+  /* ---------- 单节点持续下载测速 ---------- */
 
-  function calculateStability(speeds) {
-    if (speeds.length < 2) {
-      return 0;
-    }
-
-    const average =
-      speeds.reduce((sum, n) => sum + n, 0) /
-      speeds.length;
-
-    if (average <= 0) {
-      return 0;
-    }
-
-    const variance =
-      speeds.reduce(
-        (sum, n) => sum + Math.pow(n - average, 2),
-        0
-      ) / speeds.length;
-
-    const deviation = Math.sqrt(variance);
-
-    // 变异系数越小，稳定性越高
-    return Math.max(
-      0,
-      Math.min(1, 1 - deviation / average)
-    );
-  }
-
-  /* ==================== 单组节点测速 ==================== */
-
-  async function testNodeGroup(
+  async function sustainedTest(
+    host,
     info,
-    hosts,
     variant,
-    generation
+    generation,
+    index,
+    count,
+    budgetStart
   ) {
-    const isCancelled = () =>
-      generation !== state.generation ||
-      !!state.manual ||
-      !state.enabled;
-
-    if (isCancelled()) return null;
-
-    /* ---------- 第一阶段：初筛及连接预热 ---------- */
-
-    log(
-      `🔍 第一阶段：初筛 ${hosts.length} 个节点`,
-      `并发 ${CONFIG.testConcurrency}`,
-      `路径模式 ${variant}`
+    const href = buildCandidateUrl(
+      info.url,
+      host,
+      variant
     );
 
-    const initialResults = await runLimited(
-      shuffleHosts(hosts),
-      CONFIG.testConcurrency,
+    const started = performance.now();
+    const targetMs = CONFIG.durationSec * 1000;
 
-      async host => {
-        if (isCancelled()) return null;
+    // 不再进行快速初筛，直接从头请求
+    let offset = 0;
+    let totalBytes = 0;
+    let effectiveBytes = 0;
+    let effectiveStart = 0;
+    let effectiveEnd = 0;
+    let resourceSize = null;
 
-        const result = await measure(
-          host,
-          info.url,
-          variant,
-          CONFIG.preTestSize,
-          CONFIG.preTestTimeout
-        );
+    let reason = '';
+    let verified = true;
 
-        if (result) {
-          debug(
-            `初筛 ${host}`,
-            `${result.averageSpeed.toFixed(2)} MB/s`,
-            `首字节 ${result.ttfb.toFixed(1)} ms`
-          );
+    const samples = [];
+
+    const overallTimeout =
+      CONFIG.warmupMs +
+      targetMs +
+      CONFIG.testTimeout * 2;
+
+    while (true) {
+      if (cancelled(generation)) return null;
+
+      const now = performance.now();
+
+      const remainingBudget =
+        CONFIG.maxTestBytes -
+        (state.downloaded - budgetStart);
+
+      if (remainingBudget < 64 * 1024) {
+        reason = '达到64MiB流量上限';
+        break;
+      }
+
+      if (now - started >= overallTimeout) {
+        reason = '总耗时超限';
+        break;
+      }
+
+      if (
+        resourceSize !== null &&
+        offset >= resourceSize
+      ) {
+        reason = '资源长度不足';
+        break;
+      }
+
+      const warmup =
+        now - started < CONFIG.warmupMs;
+
+      const requestSize = Math.min(
+        CONFIG.testSize,
+        remainingBudget,
+        resourceSize === null
+          ? Infinity
+          : resourceSize - offset
+      );
+
+      if (requestSize < 64 * 1024) {
+        reason = '剩余数据不足';
+        break;
+      }
+
+      const elapsedEffective = effectiveStart
+        ? (now - effectiveStart) / 1000
+        : 0;
+
+      state.progress =
+        `${index}/${count} ${SERVERS[host]} · ` +
+        (warmup
+          ? '预热中'
+          : `采样 ${elapsedEffective.toFixed(1)} 秒`);
+
+      const requestStart = performance.now();
+
+      const result = await readRange(
+        href,
+        offset,
+        requestSize,
+        CONFIG.testTimeout,
+        generation
+      );
+
+      if (cancelled(generation)) return null;
+
+      if (!result) {
+        reason = '请求失败或超时';
+        break;
+      }
+
+      totalBytes += result.bytes;
+      offset += result.bytes;
+
+      if (result.total !== null) {
+        resourceSize = result.total;
+      }
+
+      if (!result.verified) verified = false;
+
+      // 只统计预热完成后完整发起的请求
+      if (!warmup) {
+        if (!effectiveStart) {
+          effectiveStart = requestStart;
         }
 
-        return result;
-      }
-    );
+        effectiveEnd = performance.now();
+        effectiveBytes += result.bytes;
 
-    if (isCancelled()) return null;
+        samples.push(result.speed);
 
-    const available = initialResults
-      .filter(Boolean)
-      .sort((a, b) => b.averageSpeed - a.averageSpeed);
+        const duration =
+          effectiveEnd - effectiveStart;
 
-    if (!available.length) {
-      return null;
-    }
-
-    const finalists = available.slice(
-      0,
-      CONFIG.testFinalists
-    );
-
-    log(
-      `✅ 初筛完成，可用 ${available.length}/${hosts.length}`,
-      `进入正式测速 ${finalists.length} 个节点`
-    );
-
-    /* ---------- 第二阶段：串行大文件测速 ---------- */
-
-    const samples = new Map();
-
-    for (const node of finalists) {
-      samples.set(node.host, []);
-    }
-
-    log(
-      '📥 第二阶段：正式下载测速',
-      `每次 ${CONFIG.testSize / 1024 / 1024} MiB`,
-      `共 ${CONFIG.testRounds} 轮`
-    );
-
-    for (
-      let round = 0;
-      round < CONFIG.testRounds;
-      round++
-    ) {
-      if (isCancelled()) return null;
-
-      log(
-        `📊 正式测速第 ${round + 1}/${CONFIG.testRounds} 轮`
-      );
-
-      // 每轮随机顺序，串行测速，避免节点争抢带宽
-      const order = shuffleHosts(finalists);
-
-      for (const node of order) {
-        if (isCancelled()) return null;
-
-        const result = await measure(
-          node.host,
-          info.url,
-          variant,
-          CONFIG.testSize,
-          CONFIG.testTimeout
-        );
-
-        if (isCancelled()) return null;
-
-        if (result) {
-          samples.get(node.host).push(result);
-
-          log(
-            `${SERVERS[node.host]} (${node.host})`,
-            `下载 ${result.speed.toFixed(2)} MB/s`,
-            `平均 ${result.averageSpeed.toFixed(2)} MB/s`,
-            `首块 ${result.ttfb.toFixed(1)} ms`
-          );
-        } else {
-          debug('正式测速失败:', node.host);
-        }
-
-        await testSleep(CONFIG.testInterval);
-      }
-    }
-
-    if (isCancelled()) return null;
-
-    /* ---------- 第三阶段：计算中位数和稳定性 ---------- */
-
-    const finalResults = [];
-
-    for (const node of finalists) {
-      const records = samples.get(node.host);
-
-      // 至少成功两轮，避免一次偶然高速被选中
-      if (
-        records.length <
-        Math.ceil(CONFIG.testRounds / 2)
-      ) {
-        continue;
-      }
-
-      const speeds = records.map(r => r.speed);
-
-      const speed = median(speeds);
-
-      const averageSpeed = median(
-        records.map(r => r.averageSpeed)
-      );
-
-      const ttfb = median(
-        records.map(r => r.ttfb)
-      );
-
-      const elapsed = median(
-        records.map(r => r.elapsed)
-      );
-
-      const received = median(
-        records.map(r => r.received)
-      );
-
-      const stability = calculateStability(speeds);
-
-      const successRate =
-        records.length / CONFIG.testRounds;
-
-      finalResults.push({
-        host: node.host,
-        variant,
-        speed,
-        averageSpeed,
-        ttfb,
-        elapsed,
-        received,
-        stability,
-        successRate,
-
-        status: records[0].status,
-
-        rounds: records.length,
-
-        score: 0,
-      });
-    }
-
-    /* ---------- 综合评分 ---------- */
-
-    if (finalResults.length) {
-      const maxSpeed = Math.max(
-        ...finalResults.map(r => r.speed)
-      );
-
-      const maxAverage = Math.max(
-        ...finalResults.map(r => r.averageSpeed)
-      );
-
-      for (const result of finalResults) {
-        // 持续传输速度
-        const speedScore =
-          result.speed / maxSpeed;
-
-        // 实际请求综合速度
-        const averageScore =
-          result.averageSpeed / maxAverage;
-
-        // 响应延迟，越低越好
-        const latencyScore =
-          100 / (100 + result.ttfb);
-
-        /*
-          持续下载速度   50%
-          请求平均速度   25%
-          响应延迟       10%
-          稳定性         10%
-          成功率          5%
-        */
-
-        result.score = (
-          speedScore * 0.50 +
-          averageScore * 0.25 +
-          latencyScore * 0.10 +
-          result.stability * 0.10 +
-          result.successRate * 0.05
-        ) * 100;
-      }
-
-      finalResults.sort(
-        (a, b) => b.score - a.score
-      );
-    }
-
-    /* ---------- 保留原有 results() 接口 ---------- */
-
-    const table = [];
-
-    for (const result of finalResults) {
-      table.push({
-        节点: result.host,
-
-        服务商: SERVERS[result.host],
-
-        状态: result.status,
-
-        速度_MB每秒:
-          Number(result.speed.toFixed(3)),
-
-        平均_MB每秒:
-          Number(result.averageSpeed.toFixed(3)),
-
-        首块_ms:
-          Number(result.ttfb.toFixed(1)),
-
-        耗时_ms:
-          Number(result.elapsed.toFixed(1)),
-
-        数据量_MiB:
-          Number(
-            (result.received / 1024 / 1024).toFixed(2)
-          ),
-
-        稳定性:
-          `${(result.stability * 100).toFixed(1)}%`,
-
-        成功次数:
-          `${result.rounds}/${CONFIG.testRounds}`,
-
-        综合评分:
-          Number(result.score.toFixed(2)),
-
-        路径模式: variant,
-      });
-    }
-
-    // 显示未进入正式测速的节点
-    for (const host of hosts) {
-      if (
-        finalResults.some(result => result.host === host)
-      ) {
-        continue;
-      }
-
-      const initial = available.find(
-        result => result.host === host
-      );
-
-      const enteredFinal = samples.has(host);
-
-      table.push({
-        节点: host,
-
-        服务商: SERVERS[host],
-
-        状态: enteredFinal
-          ? '复测失败'
-          : initial
-            ? '仅初筛'
-            : '失败',
-
-        速度_MB每秒: '-',
-
-        平均_MB每秒: initial
-          ? Number(initial.averageSpeed.toFixed(3))
-          : '-',
-
-        首块_ms: initial
-          ? Number(initial.ttfb.toFixed(1))
-          : '-',
-
-        耗时_ms: initial
-          ? Number(initial.elapsed.toFixed(1))
-          : '-',
-
-        数据量_MiB: initial
-          ? Number(
-              (initial.received / 1024 / 1024)
-                .toFixed(2)
-            )
-          : '-',
-
-        稳定性: '-',
-
-        成功次数: enteredFinal
-          ? `${samples.get(host).length}/${CONFIG.testRounds}`
-          : '-',
-
-        综合评分: '-',
-
-        路径模式: variant,
-      });
-    }
-
-    state.results = table;
-
-    if (CONFIG.debug) {
-      console.table(state.results);
-    }
-
-    if (!finalResults.length) {
-      return null;
-    }
-
-    return {
-      best: finalResults[0],
-      variant,
-      count: available.length,
-      finalCount: finalResults.length,
-    };
-  }
-
-  /* ==================== 自动测速 ==================== */
-
-  async function startTest(info) {
-    if (
-      !state.enabled ||
-      state.manual ||
-      state.testing ||
-      state.done
-    ) {
-      return;
-    }
-
-    const generation = state.generation;
-
-    state.testing = true;
-    state.attempts++;
-
-    const hosts = Object.keys(SERVERS);
-    const variants = variantsFor(info);
-
-    const testStart = performance.now();
-
-    let picked = null;
-
-    log(
-      `🚀 开始智能测速，共 ${hosts.length} 个节点`,
-      `第 ${state.attempts} 次`
-    );
-
-    try {
-      for (const variant of variants) {
         if (
-          generation !== state.generation ||
-          state.manual ||
-          !state.enabled
+          duration >= targetMs &&
+          samples.length >= CONFIG.testRounds
         ) {
-          return;
-        }
-
-        picked = await testNodeGroup(
-          info,
-          hosts,
-          variant,
-          generation
-        );
-
-        if (picked) {
           break;
         }
       }
 
-      if (
-        generation !== state.generation ||
-        state.manual ||
-        !state.enabled
-      ) {
-        return;
+      if (result.bytes < requestSize) {
+        reason = '资源到达末尾';
+        break;
+      }
+    }
+
+    const duration = effectiveStart
+      ? effectiveEnd - effectiveStart
+      : 0;
+
+    const overallElapsed = performance.now() - started;
+
+    if (!totalBytes || !overallElapsed) {
+      return null;
+    }
+
+    const speed = duration > 0
+      ? effectiveBytes / duration / 1000
+      : totalBytes / overallElapsed / 1000;
+
+    const averageSpeed =
+      totalBytes / overallElapsed / 1000;
+
+    const enough =
+      duration >= targetMs &&
+      samples.length >= CONFIG.testRounds &&
+      effectiveBytes >= 512 * 1024;
+
+    const anomaly =
+      CONFIG.anomalyDetection &&
+      speed > anomalyLimit();
+
+    if (!enough && !reason) {
+      reason = '采样不足';
+    }
+
+    const confidence = anomaly
+      ? '异常速度'
+      : enough
+        ? '正常'
+        : '采样不足';
+
+    return {
+      host,
+      variant,
+      speed,
+      averageSpeed,
+      duration,
+      totalBytes,
+      effectiveBytes,
+      overallElapsed,
+
+      rounds: samples.length,
+
+      stability: stabilityOf(samples),
+
+      enough,
+      anomaly,
+      confidence,
+      verified,
+      reason,
+      score: 0,
+    };
+  }
+
+  /* ---------- 排名及评分 ---------- */
+
+  function calculateScores(results) {
+    const trusted = results.filter(
+      r => r.enough && !r.anomaly
+    );
+
+    const maxSpeed = Math.max(
+      0.001,
+      ...trusted.map(r => r.speed)
+    );
+
+    for (const r of results) {
+      if (!r.enough || r.anomaly) {
+        r.score = 0;
+        continue;
       }
 
-      if (picked) {
-        state.bestHost = picked.best.host;
-        state.variant = picked.variant;
-        state.cacheTime = Date.now();
-        state.done = true;
+      const speedScore = r.speed / maxSpeed;
 
-        // 保留原有缓存机制
-        store.set(KEY.HOST, state.bestHost);
-        store.set(KEY.TIME, state.cacheTime);
-        store.set(KEY.VARIANT, state.variant);
+      // 不再计算首块延迟
+      // 速度 85%，稳定性 15%
+      r.score = (
+        speedScore * 0.85 +
+        r.stability * 0.15
+      ) * 100;
+    }
 
-        const totalTime =
-          (performance.now() - testStart) / 1000;
+    results.sort((a, b) =>
+      b.score - a.score ||
+      Number(a.anomaly) - Number(b.anomaly) ||
+      b.speed - a.speed
+    );
+  }
 
-        log(
-          '✅ 智能测速完成',
-          `总耗时 ${totalTime.toFixed(1)} 秒`
-        );
+  function buildResults(results, failed) {
+    const table = results.map(r => ({
+      节点: r.host,
+      服务商: SERVERS[r.host],
+      状态: 206,
 
-        log(
-          '🏆 最优节点:',
-          state.bestHost,
-          `(${SERVERS[state.bestHost]})`
-        );
+      速度_MB每秒:
+        Number(r.speed.toFixed(3)),
 
-        log(
-          `📥 下载速度: ${picked.best.speed.toFixed(2)} MB/s`,
-          `平均速度: ${picked.best.averageSpeed.toFixed(2)} MB/s`
-        );
+      平均_MB每秒:
+        Number(r.averageSpeed.toFixed(3)),
 
-        log(
-          `⏱️ 首块延迟: ${picked.best.ttfb.toFixed(1)} ms`,
-          `稳定性: ${(picked.best.stability * 100).toFixed(1)}%`,
-          `综合评分: ${picked.best.score.toFixed(2)}`
-        );
+      等效带宽_Mbps:
+        Number((r.speed * 8).toFixed(2)),
 
-        log(
-          `初筛可用: ${picked.count}/${hosts.length}`,
-          `正式测速通过: ${picked.finalCount}`,
-          `路径模式: ${state.variant}`
-        );
+      耗时_ms:
+        Number(r.overallElapsed.toFixed(1)),
 
-      } else {
-        state.bestHost = '';
+      有效采样秒:
+        Number((r.duration / 1000).toFixed(2)),
 
-        if (state.attempts >= CONFIG.maxRetry) {
-          state.done = true;
+      数据量_MiB:
+        Number((r.totalBytes / MiB).toFixed(2)),
+
+      有效数据_MiB:
+        Number((r.effectiveBytes / MiB).toFixed(2)),
+
+      稳定性: r.rounds >= 2
+        ? `${(r.stability * 100).toFixed(1)}%`
+        : '—',
+
+      成功次数: r.rounds,
+
+      综合评分: r.score
+        ? Number(r.score.toFixed(2))
+        : '—',
+
+      可信度: r.confidence,
+
+      区间校验: r.verified
+        ? '已验证'
+        : '响应头不可见',
+
+      备注: r.reason || '',
+
+      路径模式: r.variant,
+    }));
+
+    for (const host of failed) {
+      table.push({
+        节点: host,
+        服务商: SERVERS[host],
+        状态: '失败',
+        速度_MB每秒: '—',
+        平均_MB每秒: '—',
+        稳定性: '—',
+        综合评分: '—',
+        可信度: '未完成',
+        备注: '请求失败、超时或不支持分段下载',
+      });
+    }
+
+    return table;
+  }
+
+  /* ---------- 手动测速入口 ---------- */
+
+  async function startTest(info, hosts) {
+    if (
+      !state.enabled ||
+      state.testing ||
+      !hosts.length
+    ) return null;
+
+    const generation = ++state.generation;
+
+    state.testing = true;
+    state.downloaded = 0;
+    state.results = [];
+    state.testIndex = 0;
+    state.testCount = hosts.length;
+    state.progress = '准备测速';
+
+    const results = [];
+    const failed = [];
+
+    // 固定本次路径设置，避免测速过程中受到更改
+    const variants = variantsFor(info);
+
+    log(
+      '🚀 开始手动测速',
+      `节点 ${hosts.length} 个`,
+      `带宽 ${CONFIG.bandwidthMbps} Mbps`,
+      `有效采样 ${CONFIG.durationSec} 秒`
+    );
+
+    try {
+      // 逐个节点测速，避免多个节点争抢本地带宽
+      for (let i = 0; i < hosts.length; i++) {
+        if (cancelled(generation)) return null;
+
+        const host = hosts[i];
+
+        state.currentTestHost = host;
+        state.testIndex = i + 1;
+
+        const budgetStart = state.downloaded;
+
+        let result = null;
+
+        for (const variant of variants) {
+          if (cancelled(generation)) return null;
+
+          if (
+            state.downloaded - budgetStart >=
+            CONFIG.maxTestBytes
+          ) break;
+
+          state.progress =
+            `${i + 1}/${hosts.length} ` +
+            `${SERVERS[host]} · 准备测速`;
+
+          try {
+            result = await sustainedTest(
+              host,
+              info,
+              variant,
+              generation,
+              i + 1,
+              hosts.length,
+              budgetStart
+            );
+          } catch (e) {
+            debug('节点测速异常:', host, e);
+          }
+
+          if (cancelled(generation)) return null;
+
+          // 当前路径可用时，不再尝试其他路径
+          if (result) break;
         }
 
-        warn('没有通过正式测速的节点，沿用原始 CDN');
+        if (cancelled(generation)) return null;
+
+        if (result) {
+          results.push(result);
+
+          log(
+            SERVERS[host],
+            `${result.speed.toFixed(2)} MB/s`,
+            `${(result.speed * 8).toFixed(1)} Mbps`,
+            `采样 ${(result.duration / 1000).toFixed(2)} 秒`,
+            result.confidence
+          );
+
+        } else {
+          failed.push(host);
+          warn('测速失败:', SERVERS[host]);
+        }
+
+        calculateScores(results);
+
+        state.results = buildResults(
+          results,
+          failed
+        );
+
+        if (i < hosts.length - 1) {
+          await sleep(CONFIG.testInterval);
+        }
       }
 
-    } catch (e) {
-      warn('测速异常:', e);
+      if (cancelled(generation)) return null;
+
+      const trusted = results.filter(
+        r => r.enough && !r.anomaly
+      );
+
+      // 只返回结果，绝不自动切换播放节点
+      return {
+        total: hosts.length,
+        measured: results.length,
+        trusted: trusted.length,
+        failed: failed.length,
+        results: state.results,
+      };
 
     } finally {
       if (generation === state.generation) {
         state.testing = false;
+        state.progress = '';
+        state.currentTestHost = '';
+        state.testIndex = 0;
+        state.testCount = 0;
+
+        log(
+          '测速结束，读取数据约',
+          (state.downloaded / MiB).toFixed(1),
+          'MiB'
+        );
       }
     }
   }
@@ -1231,86 +1113,45 @@
   /* ==================== 请求拦截 ==================== */
 
   function intercept(raw, type) {
-    if (!state.enabled) {
-      return raw;
-    }
+    if (!state.enabled) return raw;
 
     const h = hit(raw);
 
     if (!h) return raw;
 
-    // 记录原始媒体地址
+    // 只记录最近的媒体请求
+    // 不触发任何自动测速
     state.lastUrl = raw;
 
-    state.stats.matched++;
+    const s = state.stats;
 
-    if (type === 'fetch') {
-      state.stats.fetch++;
-    }
-
-    if (type === 'xhr') {
-      state.stats.xhr++;
-    }
-
-    if (h.cls.kind === 'pcdn') {
-      state.stats.pcdn++;
-    } else {
-      state.stats.mirror++;
-    }
+    s.matched++;
+    s[type]++;
+    s[h.cls.kind]++;
 
     const source = h.info.host;
 
-    state.stats.sources[source] =
-      (state.stats.sources[source] || 0) + 1;
-
-    // 自动模式缓存到期
-    if (
-      !state.manual &&
-      state.done &&
-      state.cacheTime &&
-      Date.now() - state.cacheTime >= CONFIG.cacheTTL
-    ) {
-      state.done = false;
-      state.bestHost = '';
-      state.cacheTime = 0;
-      state.attempts = 0;
-    }
-
-    // 自动测速
-    if (
-      !state.manual &&
-      !state.done &&
-      !state.testing &&
-      !(navigator.connection &&
-        navigator.connection.saveData)
-    ) {
-      startTest(h.info).catch(e => {
-        warn('测速启动失败:', e);
-      });
-    }
+    s.sources[source] = (s.sources[source] || 0) + 1;
 
     const output = rewrite(raw);
 
     state.lastRewritten = output;
 
     if (output !== raw) {
-      state.stats.rewritten++;
+      s.rewritten++;
 
       debug(
         '替换:',
-        h.info.host,
+        source,
         '→',
         new URL(output).host
       );
-
     } else {
-      state.stats.unchanged++;
+      s.unchanged++;
     }
 
     return output;
   }
-
-  /* ==================== 拦截 Fetch ==================== */
 
   W.fetch = function (input, init) {
     try {
@@ -1318,41 +1159,33 @@
         init?.method || input?.method || 'GET'
       ).toUpperCase();
 
-      if (method !== 'GET') {
-        return origFetch(input, init);
-      }
+      if (method === 'GET') {
+        if (
+          typeof input === 'string' ||
+          input instanceof W.URL
+        ) {
+          const raw = String(input);
+          const output = intercept(raw, 'fetch');
 
-      if (
-        typeof input === 'string' ||
-        input instanceof W.URL
-      ) {
-        const raw = String(input);
-        const output = intercept(raw, 'fetch');
+          if (output !== raw) input = output;
 
-        if (output !== raw) {
-          input = output;
-        }
+        } else if (
+          typeof W.Request !== 'undefined' &&
+          input instanceof W.Request
+        ) {
+          const output = intercept(input.url, 'fetch');
 
-      } else if (
-        typeof W.Request !== 'undefined' &&
-        input instanceof W.Request
-      ) {
-        const raw = input.url;
-        const output = intercept(raw, 'fetch');
-
-        if (output !== raw) {
-          input = new W.Request(output, input);
+          if (output !== input.url) {
+            input = new W.Request(output, input);
+          }
         }
       }
-
     } catch (e) {
       debug('Fetch 拦截异常:', e);
     }
 
     return origFetch(input, init);
   };
-
-  /* ==================== 拦截 XHR ==================== */
 
   W.XMLHttpRequest.prototype.open = function (
     method,
@@ -1367,7 +1200,6 @@
       ) {
         args[1] = intercept(String(url), 'xhr');
       }
-
     } catch (e) {
       debug('XHR 拦截异常:', e);
     }
@@ -1375,31 +1207,11 @@
     return origOpen.apply(this, args);
   };
 
-  /* ==================== 清理自动缓存 ==================== */
-
-  function clearCache() {
-    store.set(KEY.HOST, '');
-    store.set(KEY.TIME, 0);
-    store.set(KEY.VARIANT, 'keep');
-
-    state.generation++;
-
-    state.bestHost = '';
-    state.variant = 'keep';
-
-    state.done = false;
-    state.testing = false;
-    state.attempts = 0;
-    state.cacheTime = 0;
-    state.results = [];
-  }
-
-  /* ==================== 调试接口 ==================== */
+  /* ==================== 控制台接口 ==================== */
 
   const api = {
-
     get best() {
-      return state.bestHost;
+      return state.manual;
     },
 
     get enabled() {
@@ -1411,9 +1223,7 @@
     },
 
     get mode() {
-      return state.manual
-        ? '手动模式'
-        : '自动模式';
+      return state.manual ? '手动锁定' : '原始 CDN';
     },
 
     get variant() {
@@ -1421,15 +1231,15 @@
 
       return info
         ? getVariant(info.url)
-        : state.variant;
+        : 'keep';
     },
 
     get testing() {
       return state.testing;
     },
 
-    get done() {
-      return state.done;
+    get selected() {
+      return getSelected();
     },
 
     get lastUrl() {
@@ -1440,545 +1250,337 @@
       return state.lastRewritten;
     },
 
-    /* ---------- 查看所有节点 ---------- */
-
     list() {
       console.table(
-        Object.entries(SERVERS).map(
-          ([host, name], index) => ({
-            序号: index + 1,
-            节点: host,
-            服务商: name,
-            当前使用: host === state.bestHost
-              ? '✅'
-              : '',
-          })
-        )
+        HOSTS.map((host, i) => ({
+          序号: i + 1,
+          节点: host,
+          服务商: SERVERS[host],
+          当前锁定: host === state.manual ? '✅' : '',
+          勾选测速: state.selected.has(host) ? '☑' : '',
+        }))
       );
     },
 
-    /* ---------- 手动设置节点 ---------- */
-
     set(host) {
-      // 支持序号选择
-      if (
-        typeof host === 'number' ||
-        /^\d+$/.test(String(host))
-      ) {
-        host = Object.keys(SERVERS)[Number(host) - 1];
-      }
+      host = resolveHost(host);
 
-      host = normalizeHost(host);
-
-      if (!validHost(host)) {
-        warn('❌ 不支持的节点:', host);
-
+      if (!host) {
+        warn('无效节点');
         api.list();
-
         return false;
       }
 
-      // 使正在进行的测速结果失效
-      state.generation++;
-      state.testing = false;
-
       state.manual = host;
-      state.bestHost = host;
-
-      state.done = true;
-      state.attempts = 0;
-      state.variant = 'keep';
-
       state.enabled = true;
 
       store.set(KEY.MANUAL, host);
       store.set(KEY.ENABLED, true);
 
-      log(
-        '🔒 已手动锁定:',
-        host,
-        `(${SERVERS[host]})`
-      );
-
-      log('已永久保存，后续匹配请求将使用该节点');
+      log('🔒 已锁定:', SERVERS[host]);
 
       return true;
     },
 
-    /* ---------- 恢复自动测速 ---------- */
-
-    auto() {
+    original() {
       state.manual = '';
-      state.enabled = true;
-
       store.set(KEY.MANUAL, '');
-      store.set(KEY.ENABLED, true);
 
-      clearCache();
+      log('已恢复原始 CDN');
 
-      log('🚀 已恢复自动测速');
-
-      const h = hit(state.lastUrl);
-
-      if (
-        h &&
-        !(navigator.connection &&
-          navigator.connection.saveData)
-      ) {
-        return startTest(h.info);
-      }
-
-      log('等待下一次媒体请求');
+      return true;
     },
 
-    /* ---------- 清空自动测速缓存 ---------- */
-
-    reset() {
-      if (state.manual) {
-        warn('当前已锁定节点，请先执行 __biliCdn.auto()');
+    select(hosts) {
+      if (state.testing) {
+        warn('请先停止测速');
         return false;
       }
 
-      clearCache();
+      const list = Array.isArray(hosts)
+        ? hosts
+        : [hosts];
 
-      log('🗑️ 缓存已清空，下一次媒体请求将重新测速');
+      const resolved = list.map(resolveHost);
+
+      if (resolved.some(host => !host)) {
+        warn('包含无效节点');
+        return false;
+      }
+
+      state.selected = new Set(resolved);
+
+      saveSelected();
+
+      log('已选择测速节点:', getSelected());
 
       return true;
     },
 
-    /* ---------- 重新测速 ---------- */
-
-    async retest(url) {
-      if (state.manual) {
-        warn('当前为手动模式，请先执行 __biliCdn.auto()');
-        return;
-      }
-
+    async test(hosts, url) {
       if (!state.enabled) {
-        warn('请先执行 __biliCdn.enable()');
-        return;
-      }
-
-      if (state.testing) {
-        warn('正在测速，请稍后再试');
-        return;
-      }
-
-      const raw = url || state.lastUrl;
-
-      const h = hit(raw);
-
-      if (!h) {
-        warn('未找到有效媒体分片，请先播放视频');
-        return;
-      }
-
-      clearCache();
-
-      await startTest(h.info);
-
-      return {
-        host: state.bestHost,
-        name: SERVERS[state.bestHost] || '',
-        variant: state.variant,
-      };
-    },
-
-    /* ---------- 查看测速结果 ---------- */
-
-    results() {
-      if (!state.results.length) {
-        warn('当前页面暂无测速结果');
-        return;
-      }
-
-      console.table(state.results);
-    },
-
-    /* ---------- 域名分类 ---------- */
-
-    classify(url) {
-      const raw = url || state.lastUrl;
-      const info = parseUrl(raw);
-
-      if (!info) {
-        warn('暂无有效媒体 URL');
+        warn('请先开启 CDN 替换');
         return null;
       }
 
-      return classifyHost(info.host);
+      if (state.testing) {
+        warn('正在测速，请勿重复操作');
+        return null;
+      }
+
+      let list;
+
+      if (hosts === undefined) {
+        list = getSelected();
+      } else {
+        const input = Array.isArray(hosts)
+          ? hosts
+          : [hosts];
+
+        const resolved = input.map(resolveHost);
+
+        if (resolved.some(host => !host)) {
+          warn('包含无效节点');
+          return null;
+        }
+
+        list = [...new Set(resolved)];
+      }
+
+      if (!list.length) {
+        warn('请先勾选测速节点');
+        return null;
+      }
+
+      const h = hit(url || state.lastUrl);
+
+      if (!h) {
+        warn('请先播放视频');
+        return null;
+      }
+
+      return startTest(h.info, list);
     },
 
-    /* ---------- 替换预览 ---------- */
+    async retest(url) {
+      return api.test(undefined, url);
+    },
+
+    stop() {
+      cancelTests();
+      log('测速已停止');
+    },
+
+    reset() {
+      if (!clearResults()) {
+        warn('请先停止测速');
+        return false;
+      }
+
+      log('测速结果已清空');
+
+      return true;
+    },
+
+    results() {
+      console.table(state.results);
+    },
+
+    classify(url) {
+      const info = parseUrl(url || state.lastUrl);
+
+      return info ? classifyHost(info.host) : null;
+    },
 
     preview(url) {
       const raw = url || state.lastUrl;
 
-      if (!raw) {
-        warn('暂无媒体请求，请先播放视频');
-        return null;
-      }
-
-      if (!hit(raw)) {
-        warn('该 URL 不符合替换条件');
-        return null;
-      }
-
-      if (!state.bestHost) {
-        warn('尚未选择 CDN 节点');
-        return null;
-      }
-
-      return rewrite(raw);
+      return hit(raw) && state.manual
+        ? rewrite(raw)
+        : null;
     },
-
-    /* ---------- 查看运行状态 ---------- */
 
     status() {
-      const original = parseUrl(state.lastUrl);
-
-      const rewritten = parseUrl(
-        state.lastRewritten
-      );
-
-      const remaining = state.cacheTime
-        ? Math.max(
-            0,
-            CONFIG.cacheTTL -
-            (Date.now() - state.cacheTime)
-          )
-        : 0;
-
       console.table({
-        脚本版本: '1.3.0',
-        是否启用: state.enabled ? '✅ 是' : '❌ 否',
-        运行模式: api.mode,
-
-        当前节点: state.bestHost || '未选择',
-
-        服务商:
-          SERVERS[state.bestHost] || '未知',
-
-        手动锁定:
-          state.manual || '未锁定',
-
-        路径设置: state.pathMode,
-        当前路径模式: api.variant,
-
+        脚本版本: VERSION,
+        启用: state.enabled,
+        模式: api.mode,
+        节点: state.manual || '原始 CDN',
+        服务商: SERVERS[state.manual] || '原始 CDN',
+        路径: api.variant,
         正在测速: state.testing,
-        测速次数: state.attempts,
-
-        缓存剩余时间: state.manual
-          ? '手动锁定'
-          : `${Math.ceil(remaining / 60000)} 分钟`,
-
-        最近原始域名:
-          original?.host || '暂无',
-
-        最近请求目标域名:
-          rewritten?.host || '暂无',
-
+        测速进度: state.progress,
+        已选节点: state.selected.size,
+        签约带宽: CONFIG.bandwidthMbps + ' Mbps',
+        持续时间: CONFIG.durationSec + ' 秒',
+        异常检测: CONFIG.anomalyDetection,
+        异常阈值: anomalyLimit().toFixed(2) + ' MB/s',
+        测速流量: (state.downloaded / MiB).toFixed(2) + ' MiB',
         匹配次数: state.stats.matched,
         替换次数: state.stats.rewritten,
-        PCDN次数: state.stats.pcdn,
       });
     },
-
-    /* ---------- 查看详细统计 ---------- */
 
     stats() {
-      const s = state.stats;
+      const { sources, ...stats } = state.stats;
 
-      const rate = s.matched
-        ? (s.rewritten / s.matched * 100).toFixed(2)
-        : '0.00';
-
-      console.table({
-        匹配请求: s.matched,
-        已替换: s.rewritten,
-        未变化: s.unchanged,
-        镜像请求: s.mirror,
-        PCDN请求: s.pcdn,
-        Fetch请求: s.fetch,
-        XHR请求: s.xhr,
-        替换比例: `${rate}%`,
-      });
-
-      const sources = Object.entries(s.sources);
-
-      if (sources.length) {
-        console.table(
-          sources.map(([host, count]) => ({
-            原始域名: host,
-            请求次数: count,
-          }))
-        );
-      }
+      console.table(stats);
+      console.table(sources);
     },
-
-    /* ---------- 路径模式 ---------- */
 
     path(mode) {
       if (!['auto', 'keep', 'strip'].includes(mode)) {
-        warn('支持的路径模式: auto / keep / strip');
         return false;
       }
 
+      if (state.testing) return false;
+
       state.pathMode = mode;
-
       store.set(KEY.PATH, mode);
-
-      log('路径模式已设置为:', mode);
 
       return true;
     },
 
-    /* ---------- 开启替换 ---------- */
-
     enable() {
       state.enabled = true;
-
       store.set(KEY.ENABLED, true);
-
-      log('✅ CDN 替换已开启');
     },
-
-    /* ---------- 关闭替换 ---------- */
 
     disable() {
+      cancelTests();
       state.enabled = false;
-
-      state.generation++;
-      state.testing = false;
-
       store.set(KEY.ENABLED, false);
-
-      log('⏸️ CDN 替换已关闭，后续请求使用原始地址');
     },
-
-    /* ---------- 调试日志 ---------- */
 
     debug(enabled = true) {
       CONFIG.debug = Boolean(enabled);
-
-      log(
-        '调试日志:',
-        CONFIG.debug ? '已开启' : '已关闭'
-      );
+      log('调试日志:', CONFIG.debug);
     },
-
-    /* ---------- 帮助 ---------- */
 
     help() {
-      console.table([
-        {
-          命令: '__biliCdn.list()',
-          说明: '查看所有节点',
-        },
-        {
-          命令: '__biliCdn.set(1)',
-          说明: '按序号锁定节点',
-        },
-        {
-          命令: "__biliCdn.set('upos-sz-mirrorali')",
-          说明: '指定阿里云',
-        },
-        {
-          命令: '__biliCdn.auto()',
-          说明: '恢复自动测速',
-        },
-        {
-          命令: '__biliCdn.status()',
-          说明: '查看运行状态',
-        },
-        {
-          命令: '__biliCdn.stats()',
-          说明: '查看请求统计',
-        },
-        {
-          命令: '__biliCdn.results()',
-          说明: '查看测速排名',
-        },
-        {
-          命令: '__biliCdn.preview()',
-          说明: '预览替换地址',
-        },
-        {
-          命令: '__biliCdn.classify()',
-          说明: '判断来源类型',
-        },
-        {
-          命令: '__biliCdn.retest()',
-          说明: '重新测速',
-        },
-        {
-          命令: '__biliCdn.reset()',
-          说明: '清空测速缓存',
-        },
-        {
-          命令: '__biliCdn.enable()',
-          说明: '开启替换',
-        },
-        {
-          命令: '__biliCdn.disable()',
-          说明: '关闭替换',
-        },
-        {
-          命令: "__biliCdn.path('auto')",
-          说明: '设置路径模式',
-        },
-        {
-          命令: '__biliCdn.debug(true)',
-          说明: '开启调试日志',
-        },
-      ]);
+      console.table({
+        '__biliCdn.list()': '节点列表',
+        '__biliCdn.set(1)': '手动锁定节点',
+        '__biliCdn.original()': '恢复原始 CDN',
+        '__biliCdn.select([1,3,5])': '勾选测速节点',
+        '__biliCdn.test()': '测速已勾选节点',
+        '__biliCdn.test(1)': '单节点测速',
+        '__biliCdn.test([1,3,5])': '多节点测速',
+        '__biliCdn.retest()': '重新测速已选节点',
+        '__biliCdn.stop()': '停止测速',
+        '__biliCdn.results()': '测速结果',
+        '__biliCdn.status()': '运行状态',
+        '__biliCdn.stats()': '请求统计',
+        '__biliCdn.reset()': '清空测速结果',
+        '__biliCdn.enable()': '开启替换',
+        '__biliCdn.disable()': '关闭替换',
+        '__biliCdn.preview()': '预览替换',
+        '__biliCdn.classify()': '请求分类',
+        '__biliCdn.debug(true)': '调试日志',
+      });
     },
   };
-
-  /* ==================== 暴露控制台接口 ==================== */
 
   try {
     W.__biliCdn = api;
   } catch (e) {
-    warn('控制台接口注册失败:', e);
+    warn('控制台接口注册失败');
   }
 
   /* ==================== 脚本猫菜单 ==================== */
 
   function registerMenus() {
-    if (typeof GM_registerMenuCommand !== 'function') {
-      return;
-    }
+    if (
+      typeof GM_registerMenuCommand !== 'function' ||
+      W.top !== W.self
+    ) return;
 
-    // 避免 iframe 重复注册
-    if (W.top !== W.self) {
-      return;
-    }
+    const menu = GM_registerMenuCommand;
 
-    GM_registerMenuCommand(
-      '📊 查看运行状态',
-      () => {
-        api.status();
+    menu('📊 查看运行状态', () => {
+      W.alert([
+        `BiliCDN v${VERSION}`,
+        '',
+        `运行模式：${api.mode}`,
+        `当前节点：${SERVERS[state.manual] || '原始 CDN'}`,
+        `签约带宽：${CONFIG.bandwidthMbps} Mbps`,
+        `已选测速节点：${state.selected.size} 个`,
+        `测速状态：${state.progress || '空闲'}`,
+        `匹配次数：${state.stats.matched}`,
+        `替换次数：${state.stats.rewritten}`,
+      ].join('\n'));
+    });
 
-        W.alert([
-          'BiliCDN v1.3.0',
-          '',
-          `启用状态：${state.enabled ? '开启' : '关闭'}`,
-          `运行模式：${api.mode}`,
-          `当前节点：${state.bestHost || '未选择'}`,
-          `服务商：${SERVERS[state.bestHost] || '未知'}`,
-          `路径模式：${state.pathMode}`,
-          `正在测速：${state.testing ? '是' : '否'}`,
-          '',
-          `匹配次数：${state.stats.matched}`,
-          `替换次数：${state.stats.rewritten}`,
-          `PCDN次数：${state.stats.pcdn}`,
-        ].join('\n'));
+    menu('🔒 手动选择 CDN 节点', () => {
+      const text = HOSTS.map(
+        (h, i) => `${i + 1}. ${SERVERS[h]}`
+      ).join('\n');
+
+      const value = W.prompt(
+        '请选择节点：\n\n0. 原始 CDN\n' + text
+      );
+
+      if (value === null) return;
+
+      if (value.trim() === '0') {
+        api.original();
+        return;
       }
-    );
 
-    GM_registerMenuCommand(
-      '🔒 手动选择 CDN 节点',
-      () => {
-        const hosts = Object.keys(SERVERS);
+      if (!api.set(value.trim())) {
+        W.alert('节点无效');
+      }
+    });
 
-        const text = hosts.map((host, index) =>
-          `${index + 1}. ${SERVERS[host]}  ${host}`
-        ).join('\n');
+    menu('☁️ 锁定阿里云', () => api.set(1));
+    menu('☁️ 锁定腾讯云', () => api.set(3));
+    menu('☁️ 锁定华为云', () => api.set(5));
+    menu('☁️ 锁定百度云', () => api.set(7));
 
-        const currentIndex =
-          hosts.indexOf(state.bestHost) + 1;
+    menu('↩️ 恢复原始 CDN', () => api.original());
 
-        const input = W.prompt(
-          '请选择 CDN 节点序号：\n\n' +
-          text +
-          '\n\n输入序号或完整节点名称：',
-          currentIndex > 0
-            ? String(currentIndex)
-            : ''
-        );
+    menu('🚀 测速已勾选节点', async () => {
+      if (!state.enabled) {
+        W.alert('请先开启 CDN 替换');
+        return;
+      }
 
-        if (input === null || !input.trim()) {
-          return;
-        }
+      if (state.testing) {
+        W.alert('正在测速');
+        return;
+      }
 
-        if (api.set(input.trim())) {
+      if (!state.selected.size) {
+        W.alert('请先在控制面板右键节点选择，勾选测速节点');
+        return;
+      }
+
+      if (!state.lastUrl) {
+        W.alert('请先播放视频');
+        return;
+      }
+
+      try {
+        const result = await api.test();
+
+        if (result) {
           W.alert(
-            '已锁定 CDN：\n' +
-            state.bestHost +
-            '\n\n' +
-            SERVERS[state.bestHost] +
-            '\n\n设置已保存，建议刷新视频页面。'
+            `测速完成：${result.measured}/${result.total}\n` +
+            `正常节点：${result.trusted}\n` +
+            `失败节点：${result.failed}\n\n` +
+            '请在测速排行榜查看详情。'
           );
-        } else {
-          W.alert('节点序号或名称无效');
         }
+      } catch (e) {
+        warn('测速异常:', e);
+        W.alert('测速发生异常');
       }
-    );
+    });
 
-    GM_registerMenuCommand(
-      '☁️ 锁定阿里云',
-      () => api.set('upos-sz-mirrorali')
-    );
-
-    GM_registerMenuCommand(
-      '☁️ 锁定腾讯云',
-      () => api.set('upos-sz-mirrorcos')
-    );
-
-    GM_registerMenuCommand(
-      '☁️ 锁定华为云',
-      () => api.set('upos-sz-mirrorhw')
-    );
-
-    GM_registerMenuCommand(
-      '☁️ 锁定百度云',
-      () => api.set('upos-sz-mirrorbos')
-    );
-
-    GM_registerMenuCommand(
-      '🚀 恢复自动测速',
-      () => api.auto()
-    );
-
-    GM_registerMenuCommand(
-      '🔄 重新测速',
-      () => {
-        if (state.manual) {
-          W.alert('当前为手动模式，请先恢复自动测速。');
-          return;
-        }
-
-        if (!state.lastUrl) {
-          W.alert('请先播放视频，再重新测速。');
-          return;
-        }
-
-        api.retest();
-      }
-    );
-
-    GM_registerMenuCommand(
-      '✅ 开启 CDN 替换',
-      () => api.enable()
-    );
-
-    GM_registerMenuCommand(
-      '⏸️ 关闭 CDN 替换',
-      () => api.disable()
-    );
-
-    GM_registerMenuCommand(
-      '🗑️ 清空测速缓存',
-      () => {
-        if (state.manual) {
-          W.alert('当前为手动锁定模式，请先恢复自动测速。');
-          return;
-        }
-
-        api.reset();
-      }
-    );
+    menu('⏹ 停止测速', () => api.stop());
+    menu('✅ 开启 CDN 替换', () => api.enable());
+    menu('⏸️ 关闭 CDN 替换', () => api.disable());
+    menu('🗑️ 清空测速结果', () => api.reset());
   }
 
   try {
@@ -1987,16 +1589,1698 @@
     warn('菜单注册异常:', e);
   }
 
-  /* ==================== 启动完成 ==================== */
+  /* ==================== 轻量悬浮 UI ==================== */
+
+  function createPanel() {
+    if (
+      W.top !== W.self ||
+      !document.body ||
+      document.getElementById('bili-cdn-ui-host')
+    ) return;
+
+    const host = document.createElement('div');
+
+    host.id = 'bili-cdn-ui-host';
+
+    document.body.appendChild(host);
+
+    const root = host.attachShadow({ mode: 'closed' });
+
+    root.innerHTML = `
+      <style>
+        :host {
+          all:initial;
+          --bg:#161b26;
+          --card:#202736;
+          --line:#30394b;
+          --text:#edf2fa;
+          --muted:#95a3ba;
+          --blue:#35baf6;
+          --green:#42dba0;
+          --pink:#fb7299;
+          --yellow:#ffc666;
+        }
+
+        * {box-sizing:border-box}
+
+        [hidden] {display:none!important}
+
+        button,select,input {font:inherit}
+
+        button,select {cursor:pointer}
+
+        button {
+          border:0;
+          color:var(--text);
+        }
+
+        button:disabled,select:disabled,input:disabled {
+          opacity:.45;
+          cursor:not-allowed;
+        }
+
+        .ui {
+          position:fixed;
+          right:20px;
+          bottom:88px;
+          z-index:2147483646;
+          color:var(--text);
+          font:13px/1.5 -apple-system,
+            BlinkMacSystemFont,"Microsoft YaHei",sans-serif;
+          color-scheme:dark;
+          text-align:left;
+        }
+
+        .launcher {
+          display:flex;
+          align-items:center;
+          gap:7px;
+          height:38px;
+          padding:0 13px;
+          background:#172335;
+          color:#72d3ff;
+          border:1px solid #334b64;
+          border-radius:12px;
+          box-shadow:0 4px 15px #0003;
+          font-weight:700;
+        }
+
+        .launcher:hover {background:#223c55}
+
+        .panel {
+          width:min(360px,calc(100vw - 32px));
+          max-height:calc(100vh - 115px);
+          overflow:auto;
+          overscroll-behavior:contain;
+          scrollbar-width:thin;
+          padding:17px;
+          border-radius:18px;
+          border:1px solid var(--line);
+          background:var(--bg);
+          box-shadow:0 12px 38px #0005;
+        }
+
+        .header {
+          display:flex;
+          align-items:center;
+          gap:8px;
+          margin-bottom:15px;
+        }
+
+        .logo {
+          display:grid;
+          place-items:center;
+          width:30px;
+          height:30px;
+          color:var(--blue);
+          background:#123b53;
+          border-radius:9px;
+        }
+
+        .title {
+          font-size:17px;
+          font-weight:750;
+        }
+
+        .blue {color:var(--blue)}
+
+        #status {
+          margin-left:auto;
+          font-size:11px;
+        }
+
+        .close {
+          width:27px;
+          height:28px;
+          padding:0;
+          background:transparent;
+          color:var(--muted);
+          font-size:22px;
+        }
+
+        .close:hover {color:var(--pink)}
+
+        .card {
+          padding:14px;
+          background:var(--card);
+          border:1px solid var(--line);
+          border-radius:13px;
+          margin-bottom:12px;
+        }
+
+        .muted {
+          color:var(--muted);
+          font-size:11px;
+        }
+
+        .node-row {
+          display:flex;
+          justify-content:space-between;
+          align-items:center;
+          gap:8px;
+          margin:4px 0;
+        }
+
+        #node {
+          font-size:21px;
+          font-weight:700;
+        }
+
+        #mode {
+          font-size:11px;
+          padding:3px 8px;
+          border-radius:6px;
+          background:#123b53;
+          color:var(--blue);
+        }
+
+        #hostname {
+          color:var(--muted);
+          font-size:11px;
+          overflow-wrap:anywhere;
+        }
+
+        .metrics {
+          display:grid;
+          grid-template-columns:1fr 1fr 1fr;
+          margin-top:14px;
+          padding-top:12px;
+          border-top:1px solid var(--line);
+        }
+
+        .metric {text-align:center}
+
+        .metric+.metric {
+          border-left:1px solid var(--line);
+        }
+
+        .metric strong {
+          display:block;
+          font-size:17px;
+          font-weight:650;
+          font-variant-numeric:tabular-nums;
+        }
+
+        #speed {color:var(--blue)}
+        #stability {color:var(--green)}
+        #bandwidth {color:#c2a7ff}
+
+        .row {
+          display:flex;
+          justify-content:space-between;
+          align-items:center;
+          gap:8px;
+          min-height:40px;
+        }
+
+        select {
+          width:165px;
+          height:31px;
+          background:var(--card);
+          border:1px solid var(--line);
+          border-radius:8px;
+          color:var(--text);
+          padding:0 8px;
+          font-size:12px;
+        }
+
+        select:focus {border-color:var(--blue)}
+
+        #server:hover:not(:disabled) {
+          border-color:var(--blue);
+        }
+
+        .switch {
+          appearance:none;
+          width:37px;
+          height:21px;
+          background:#424e62;
+          border-radius:20px;
+          margin:0;
+          cursor:pointer;
+          position:relative;
+        }
+
+        .switch:after {
+          content:"";
+          width:15px;
+          height:15px;
+          background:white;
+          border-radius:50%;
+          position:absolute;
+          left:3px;
+          top:3px;
+        }
+
+        .switch:checked {background:#159fd9}
+
+        .switch:checked:after {left:19px}
+
+        .actions {
+          display:flex;
+          gap:9px;
+          margin:12px 0;
+        }
+
+        .btn {
+          flex:1;
+          height:35px;
+          border-radius:9px;
+          font-size:12px;
+          font-weight:600;
+          background:#293448;
+        }
+
+        .btn:hover:not(:disabled) {
+          background:#374761;
+        }
+
+        .primary {background:#119acf}
+
+        .primary:hover:not(:disabled) {
+          background:#18afe6;
+        }
+
+        .stop {background:#a43c59}
+
+        .stop:hover:not(:disabled) {
+          background:#be496b;
+        }
+
+        details {border-top:1px solid var(--line)}
+
+        summary {
+          cursor:pointer;
+          color:#d7e1ef;
+          padding:12px 2px;
+          user-select:none;
+        }
+
+        summary:hover {color:var(--blue)}
+
+        summary::marker {color:var(--muted)}
+
+        .inside {padding:0 2px 12px}
+
+        .inside select {width:125px}
+
+        /* ---------- 测速节点勾选区域 ---------- */
+
+        #testDetails {
+          margin-top:10px;
+        }
+
+        #testDetails summary {
+          position:relative;
+          padding-right:78px;
+        }
+
+        .badge {
+          position:absolute;
+          right:2px;
+          top:10px;
+          padding:3px 8px;
+          background:#123b53;
+          color:var(--blue);
+          font-size:11px;
+          border-radius:6px;
+        }
+
+        .select-tools {
+          display:flex;
+          gap:6px;
+          margin-bottom:9px;
+        }
+
+        .mini-btn {
+          flex:1;
+          padding:6px 4px;
+          border-radius:7px;
+          background:#293448;
+          color:#cfdaed;
+          font-size:11px;
+        }
+
+        .mini-btn:hover:not(:disabled) {
+          background:#374761;
+          color:var(--blue);
+        }
+
+        .check-grid {
+          display:grid;
+          grid-template-columns:1fr 1fr;
+          gap:6px;
+        }
+
+        .check-item {
+          display:flex;
+          align-items:center;
+          gap:6px;
+          min-width:0;
+          min-height:33px;
+          padding:7px 8px;
+          background:var(--card);
+          border:1px solid var(--line);
+          border-radius:8px;
+          cursor:pointer;
+          user-select:none;
+          font-size:12px;
+        }
+
+        .check-item:hover {
+          border-color:#4a6581;
+          background:#26364a;
+        }
+
+        .check-item.checked {
+          background:#14364b;
+          border-color:#237ba4;
+          color:#79d7ff;
+        }
+
+        .check-item.current {
+          box-shadow:inset 3px 0 var(--green);
+        }
+
+        .check-item.running {
+          border-color:var(--yellow);
+          color:var(--yellow);
+        }
+
+        .check-item input {
+          width:14px;
+          height:14px;
+          margin:0;
+          flex-shrink:0;
+          cursor:pointer;
+          accent-color:#1baee8;
+        }
+
+        .check-name {
+          overflow:hidden;
+          text-overflow:ellipsis;
+          white-space:nowrap;
+        }
+
+        .check-mark {
+          color:var(--green);
+          margin-left:auto;
+          font-size:10px;
+        }
+
+        .selected-summary {
+          color:var(--muted);
+          font-size:11px;
+          line-height:1.7;
+          margin-top:9px;
+          overflow-wrap:anywhere;
+        }
+
+        /* ---------- 测速排行榜 ---------- */
+
+        .rank {
+          display:grid;
+          grid-template-columns:20px 1fr auto;
+          gap:8px;
+          align-items:center;
+          padding:9px 3px;
+          border-bottom:1px solid #ffffff0c;
+          font-size:12px;
+          border-radius:6px;
+        }
+
+        .rank.clickable {
+          cursor:pointer;
+        }
+
+        .rank.clickable:hover {
+          background:#243247;
+        }
+
+        .rank-num {
+          color:var(--muted);
+          text-align:center;
+        }
+
+        .rank-name {
+          font-weight:500;
+        }
+
+        .rank-speed {
+          font-weight:650;
+          white-space:nowrap;
+          text-align:right;
+          font-variant-numeric:tabular-nums;
+        }
+
+        .rank-info {
+          font-size:10px;
+          color:var(--muted);
+          margin-top:3px;
+        }
+
+        .statrow {
+          display:flex;
+          justify-content:space-between;
+          gap:12px;
+          padding:5px 0;
+          font-size:12px;
+          color:var(--muted);
+        }
+
+        .statrow span:last-child {
+          color:var(--text);
+          text-align:right;
+          overflow-wrap:anywhere;
+        }
+
+        .tip {
+          font-size:11px;
+          color:var(--muted);
+          line-height:1.7;
+          margin:7px 0;
+        }
+
+        .notice {
+          padding:9px 11px;
+          border-radius:8px;
+          font-size:12px;
+          margin-bottom:10px;
+          background:#14384a;
+          color:#8ddcef;
+        }
+
+        #progress {
+          background:#312d23;
+          color:var(--yellow);
+        }
+
+        .progress-track {
+          width:100%;
+          height:4px;
+          margin-top:8px;
+          background:#524831;
+          border-radius:4px;
+          overflow:hidden;
+        }
+
+        #progressBar {
+          width:0;
+          height:100%;
+          background:var(--yellow);
+          border-radius:4px;
+          transition:width .3s;
+        }
+
+        .footer {
+          border-top:1px solid var(--line);
+          padding-top:12px;
+          display:flex;
+          justify-content:space-between;
+          gap:6px;
+          font-size:11px;
+          color:var(--muted);
+        }
+
+        .subtitle {
+          color:var(--blue);
+          font-size:11px;
+          font-weight:600;
+          margin:10px 0 5px;
+        }
+
+        @media(max-width:480px) {
+          .ui {right:12px;bottom:65px}
+          .panel {max-height:calc(100vh - 90px)}
+        }
+      </style>
+
+      <div class="ui">
+
+        <button class="launcher" id="launcher">
+          <svg width="17" height="17"
+               viewBox="0 0 24 24"
+               fill="none" stroke="currentColor"
+               stroke-width="2.5"
+               stroke-linecap="round">
+            <path d="M3 19V15M9 19V11M15 19V7M21 19V3"/>
+          </svg>
+          CDN
+        </button>
+
+        <section class="panel" id="panel" hidden>
+
+          <div class="header">
+
+            <div class="logo">
+              <svg width="20" height="20"
+                   viewBox="0 0 24 24"
+                   fill="none" stroke="currentColor"
+                   stroke-width="2"
+                   stroke-linecap="round">
+                <path d="M3 17a10 10 0 1 1 18 0"/>
+                <path d="M12 14l5-6"/>
+                <circle cx="12" cy="14" r="1"/>
+              </svg>
+            </div>
+
+            <div class="title">
+              Bili<span class="blue">CDN</span>
+            </div>
+
+            <span class="muted">v${VERSION}</span>
+
+            <div id="status">● 运行中</div>
+
+            <button class="close" id="close">×</button>
+
+          </div>
+
+          <div class="card">
+
+            <div class="muted">当前播放节点</div>
+
+            <div class="node-row">
+              <div id="node">原始 CDN</div>
+              <div id="mode">未锁定</div>
+            </div>
+
+            <div id="hostname">等待媒体请求</div>
+
+            <div class="metrics">
+
+              <div class="metric">
+                <strong id="speed">—</strong>
+                <span class="muted">测速 MB/s</span>
+              </div>
+
+              <div class="metric">
+                <strong id="bandwidth">—</strong>
+                <span class="muted">带宽 Mbps</span>
+              </div>
+
+              <div class="metric">
+                <strong id="stability">—</strong>
+                <span class="muted">稳定性</span>
+              </div>
+
+            </div>
+
+          </div>
+
+          <div id="progress" class="notice" hidden>
+            <div id="progressText"></div>
+            <div class="progress-track">
+              <div id="progressBar"></div>
+            </div>
+          </div>
+
+          <div id="notice" class="notice" hidden></div>
+
+          <label class="row">
+            CDN 替换
+            <input id="enabled" class="switch" type="checkbox">
+          </label>
+
+          <label class="row" id="serverRow">
+            节点选择
+            <select id="server"
+                    title="左键选择播放节点，右键勾选测速节点">
+              <option value="">原始 CDN</option>
+            </select>
+          </label>
+
+          <div class="tip">
+            左键锁定播放节点，右键节点选择可勾选测速。
+          </div>
+
+          <label class="row">
+            路径处理
+            <select id="path">
+              <option value="auto">自动处理</option>
+              <option value="keep">保留原路径</option>
+              <option value="strip">去掉前缀</option>
+            </select>
+          </label>
+
+          <details id="testDetails">
+
+            <summary>
+              选择测速节点
+              <span class="badge" id="selectedCount">
+                已选 0 个
+              </span>
+            </summary>
+
+            <div class="inside">
+
+              <div class="select-tools">
+                <button class="mini-btn" id="selectAll">
+                  全选
+                </button>
+
+                <button class="mini-btn" id="selectInvert">
+                  反选
+                </button>
+
+                <button class="mini-btn" id="selectClear">
+                  清空
+                </button>
+
+                <button class="mini-btn" id="selectCurrent">
+                  仅当前
+                </button>
+              </div>
+
+              <div class="check-grid" id="checkGrid"></div>
+
+              <div class="selected-summary"
+                   id="selectedInfo"></div>
+
+              <div class="tip">
+                逐个节点测速，不会自动切换播放节点。
+                绿色标记表示当前锁定节点。
+              </div>
+
+            </div>
+
+          </details>
+
+          <div class="actions">
+            <button id="retest" class="btn primary">
+              开始测速
+            </button>
+
+            <button id="reset" class="btn">
+              清空结果
+            </button>
+          </div>
+
+          <details id="rankDetails">
+            <summary>测速排行榜</summary>
+            <div class="inside" id="rankList"></div>
+          </details>
+
+          <details id="statsDetails">
+            <summary>请求统计</summary>
+            <div class="inside" id="statsList"></div>
+          </details>
+
+          <details>
+            <summary>高级设置</summary>
+
+            <div class="inside">
+
+              <div class="subtitle">带宽与持续测速</div>
+
+              <div id="networkOptions"></div>
+
+              <label class="row">
+                异常速度检测
+                <input id="anomaly" class="switch"
+                       type="checkbox">
+              </label>
+
+              <div class="tip" id="limitInfo"></div>
+
+              <div class="subtitle">测速参数</div>
+
+              <div id="configList"></div>
+
+              <label class="row">
+                调试日志
+                <input id="debug" class="switch"
+                       type="checkbox">
+              </label>
+
+              <div class="tip" id="traffic"></div>
+
+              <div class="actions">
+                <button class="btn primary" id="save">
+                  保存设置
+                </button>
+
+                <button class="btn" id="defaults">
+                  恢复默认
+                </button>
+              </div>
+
+            </div>
+          </details>
+
+          <div class="footer">
+            <span id="summary">等待媒体请求</span>
+            <span id="trafficTotal">测速 0 MiB</span>
+          </div>
+
+        </section>
+
+      </div>
+    `;
+
+    const $ = id => root.getElementById(id);
+
+    const inputs = {};
+    const checkboxes = new Map();
+
+    let refreshTimer;
+    let noticeTimer;
+
+    let lastResults = null;
+    let lastStats = '';
+    let lastManual = null;
+    let lastSelection = '';
+
+    /* ---------- 初始化播放节点 ---------- */
+
+    for (const [host, name] of Object.entries(SERVERS)) {
+      const option = document.createElement('option');
+
+      option.value = host;
+      option.textContent = name;
+      option.title = host;
+
+      $('server').appendChild(option);
+    }
+
+    /* ---------- 初始化测速勾选节点 ---------- */
+
+    for (const [host, name] of Object.entries(SERVERS)) {
+      const label = document.createElement('label');
+
+      label.className = 'check-item';
+      label.title = host;
+
+      const input = document.createElement('input');
+
+      input.type = 'checkbox';
+      input.value = host;
+      input.checked = state.selected.has(host);
+
+      const text = document.createElement('span');
+
+      text.className = 'check-name';
+      text.textContent = name;
+
+      const mark = document.createElement('span');
+
+      mark.className = 'check-mark';
+      mark.textContent = '●';
+      mark.hidden = true;
+
+      input.onchange = () => {
+        if (state.testing) {
+          input.checked = state.selected.has(host);
+          return;
+        }
+
+        if (input.checked) {
+          state.selected.add(host);
+        } else {
+          state.selected.delete(host);
+        }
+
+        saveSelected();
+        updateSelection();
+        render();
+      };
+
+      label.append(input, text, mark);
+
+      $('checkGrid').appendChild(label);
+
+      checkboxes.set(host, {
+        input,
+        label,
+        mark,
+      });
+    }
+
+    /* ---------- 初始化设置 ---------- */
+
+    for (const [key, item] of Object.entries(OPTIONS)) {
+      const label = document.createElement('label');
+
+      label.className = 'row';
+
+      label.appendChild(
+        document.createTextNode(item.label)
+      );
+
+      const select = document.createElement('select');
+
+      for (const [value, name] of item.values) {
+        const option = document.createElement('option');
+
+        option.value = String(value);
+        option.textContent = name;
+
+        select.appendChild(option);
+      }
+
+      select.value = String(CONFIG[key]);
+
+      inputs[key] = select;
+
+      select.addEventListener('change', updateTips);
+
+      label.appendChild(select);
+
+      const target = [
+        'bandwidthMbps',
+        'durationSec',
+      ].includes(key)
+        ? 'networkOptions'
+        : 'configList';
+
+      $(target).appendChild(label);
+    }
+
+    $('anomaly').checked = CONFIG.anomalyDetection;
+    $('debug').checked = CONFIG.debug;
+
+    $('anomaly').onchange = updateTips;
+
+    function updateTips() {
+      const bandwidth = Number(
+        inputs.bandwidthMbps.value
+      );
+
+      const duration = Number(
+        inputs.durationSec.value
+      );
+
+      const count = state.selected.size;
+
+      const limit =
+        bandwidth * CONFIG.anomalyRatio / 8;
+
+      $('limitInfo').textContent =
+        `理论速度 ${(bandwidth / 8).toFixed(2)} MB/s。` +
+        ($('anomaly').checked
+          ? `超过 ${limit.toFixed(2)} MB/s 标记异常，不参与评分。`
+          : '已关闭异常速度判断。');
+
+      const maxTraffic =
+        count * CONFIG.maxTestBytes / MiB;
+
+      $('traffic').textContent =
+        `预热 ${CONFIG.warmupMs / 1000} 秒，` +
+        `有效采样目标 ${duration} 秒。` +
+        `单节点最多 ${CONFIG.maxTestBytes / MiB} MiB。` +
+        `已选 ${count} 个节点，` +
+        `预计最多读取 ${maxTraffic.toFixed(0)} MiB。` +
+        '设置保存后下次测速生效。';
+    }
+
+    function updateSelection() {
+      const count = state.selected.size;
+
+      for (const [host, item] of checkboxes) {
+        const checked = state.selected.has(host);
+
+        item.input.checked = checked;
+        item.input.disabled = state.testing;
+
+        item.label.classList.toggle(
+          'checked',
+          checked
+        );
+
+        item.label.classList.toggle(
+          'current',
+          host === state.manual && state.enabled
+        );
+
+        item.label.classList.toggle(
+          'running',
+          host === state.currentTestHost
+        );
+
+        item.mark.hidden = !(
+          host === state.manual && state.enabled
+        );
+      }
+
+      $('selectedCount').textContent =
+        `已选 ${count}/${HOSTS.length}`;
+
+      const maxTraffic =
+        count * CONFIG.maxTestBytes / MiB;
+
+      $('selectedInfo').textContent = count
+        ? `已选 ${count} 个节点 · ` +
+          `预计最多读取 ${maxTraffic.toFixed(0)} MiB`
+        : '请勾选一个或多个需要测速的节点。';
+
+      $('selectAll').disabled = state.testing;
+      $('selectInvert').disabled = state.testing;
+      $('selectClear').disabled = state.testing;
+
+      $('selectCurrent').disabled =
+        state.testing || !state.manual;
+
+      updateTips();
+
+      lastSelection = [
+        getSelected().join(','),
+        state.manual,
+        state.enabled,
+        state.testing,
+        state.currentTestHost,
+      ].join('|');
+    }
+
+    function replaceSelection(hosts) {
+      if (state.testing) return;
+
+      state.selected = new Set(hosts);
+
+      saveSelected();
+      updateSelection();
+      render();
+    }
+
+    $('selectAll').onclick = () => {
+      replaceSelection(HOSTS);
+    };
+
+    $('selectInvert').onclick = () => {
+      replaceSelection(
+        HOSTS.filter(host => !state.selected.has(host))
+      );
+    };
+
+    $('selectClear').onclick = () => {
+      replaceSelection([]);
+    };
+
+    $('selectCurrent').onclick = () => {
+      if (!state.manual) return;
+
+      replaceSelection([state.manual]);
+    };
+
+    /* ---------- 右键节点选择 ---------- */
+
+    $('serverRow').addEventListener(
+      'contextmenu',
+      event => {
+        event.preventDefault();
+        event.stopPropagation();
+
+        $('testDetails').open = true;
+
+        updateSelection();
+
+        requestAnimationFrame(() => {
+          $('testDetails').scrollIntoView({
+            block: 'nearest',
+            behavior: 'smooth',
+          });
+        });
+      }
+    );
+
+    updateSelection();
+
+    /* ---------- 提示 ---------- */
+
+    function notify(text, error = false) {
+      const el = $('notice');
+
+      el.textContent = text;
+      el.hidden = false;
+
+      el.style.color = error
+        ? '#ff9eb4'
+        : '#8ddcef';
+
+      el.style.background = error
+        ? '#482531'
+        : '#14384a';
+
+      clearTimeout(noticeTimer);
+
+      noticeTimer = setTimeout(() => {
+        el.hidden = true;
+      }, 4000);
+    }
+
+    /* ---------- 保存设置 ---------- */
+
+    function saveConfig() {
+      if (state.testing) {
+        notify('请先停止测速或等待测速结束', true);
+        return;
+      }
+
+      const values = {};
+
+      for (const [key, input] of Object.entries(inputs)) {
+        const value = Number(input.value);
+
+        if (OPTIONS[key].values.some(([v]) => v === value)) {
+          CONFIG[key] = value;
+          values[key] = value;
+        }
+      }
+
+      CONFIG.anomalyDetection = $('anomaly').checked;
+      CONFIG.debug = $('debug').checked;
+
+      values.anomalyDetection = CONFIG.anomalyDetection;
+      values.debug = CONFIG.debug;
+
+      store.set(KEY.CONFIG, values);
+
+      updateTips();
+      render();
+
+      notify('设置已保存，下次测速生效');
+    }
+
+    $('save').onclick = saveConfig;
+
+    $('defaults').onclick = () => {
+      if (state.testing) return;
+
+      for (const [key, input] of Object.entries(inputs)) {
+        input.value = String(DEFAULTS[key]);
+      }
+
+      $('anomaly').checked = DEFAULTS.anomalyDetection;
+      $('debug').checked = DEFAULTS.debug;
+
+      saveConfig();
+    };
+
+    $('debug').onchange = () => {
+      api.debug($('debug').checked);
+    };
+
+    /* ---------- 排行榜 ---------- */
+
+    function renderRank() {
+      const container = $('rankList');
+
+      container.replaceChildren();
+
+      if (!state.results.length) {
+        container.textContent = state.testing
+          ? '正在测速，请稍候…'
+          : '暂无测速结果';
+
+        return;
+      }
+
+      state.results.forEach((result, index) => {
+        const row = document.createElement('div');
+
+        row.className = 'rank';
+
+        const num = document.createElement('span');
+
+        num.className = 'rank-num';
+        num.textContent = index + 1;
+
+        const center = document.createElement('div');
+
+        const name = document.createElement('div');
+
+        name.className = 'rank-name';
+
+        name.textContent =
+          (result.节点 === state.manual ? '● ' : '') +
+          result.服务商;
+
+        name.title = result.节点;
+
+        if (result.节点 === state.manual) {
+          name.style.color = '#42dba0';
+        }
+
+        center.appendChild(name);
+
+        const speed = document.createElement('div');
+
+        speed.className = 'rank-speed';
+
+        if (typeof result.速度_MB每秒 === 'number') {
+          row.classList.add('clickable');
+
+          row.title =
+            `${result.节点}\n` +
+            `平均速度：${result.平均_MB每秒} MB/s\n` +
+            `等效带宽：${result.等效带宽_Mbps} Mbps\n` +
+            `稳定性：${result.稳定性}\n` +
+            `综合评分：${result.综合评分}\n` +
+            `路径模式：${result.路径模式}\n` +
+            `备注：${result.备注 || '无'}\n\n` +
+            '点击锁定此节点';
+
+          row.onclick = () => {
+            if (api.set(result.节点)) {
+              notify('已锁定：' + result.服务商);
+
+              lastResults = null;
+              render();
+            }
+          };
+
+          speed.textContent =
+            result.速度_MB每秒.toFixed(2) + ' MB/s';
+
+          const bandwidth = document.createElement('div');
+
+          bandwidth.className = 'rank-info';
+
+          bandwidth.textContent =
+            `${result.等效带宽_Mbps.toFixed(1)} Mbps`;
+
+          speed.appendChild(bandwidth);
+
+          const info = document.createElement('div');
+
+          info.className = 'rank-info';
+
+          info.textContent =
+            `${result.有效采样秒}s · ` +
+            `${result.数据量_MiB} MiB · ` +
+            result.可信度;
+
+          info.title = result.备注 || '';
+
+          const stability = document.createElement('div');
+
+          stability.className = 'rank-info';
+
+          stability.textContent =
+            `稳定性 ${result.稳定性} · ` +
+            `评分 ${result.综合评分}`;
+
+          if (result.可信度 === '异常速度') {
+            speed.style.color = '#fb7299';
+            info.style.color = '#fb7299';
+
+          } else if (result.可信度 === '采样不足') {
+            speed.style.color = '#ffc666';
+            info.style.color = '#ffc666';
+
+          } else {
+            speed.style.color = '#35baf6';
+          }
+
+          center.append(info, stability);
+
+        } else {
+          speed.textContent = String(result.状态);
+          speed.style.color = '#95a3ba';
+
+          const info = document.createElement('div');
+
+          info.className = 'rank-info';
+          info.textContent = '请求失败或超时';
+
+          center.appendChild(info);
+        }
+
+        row.append(num, center, speed);
+
+        container.appendChild(row);
+      });
+
+      const tip = document.createElement('div');
+
+      tip.className = 'tip';
+
+      tip.textContent =
+        '蓝色：正常　黄色：采样不足　粉色：异常速度。' +
+        '点击有测速结果的节点可直接锁定。' +
+        '综合评分：速度 85% + 稳定性 15%。';
+
+      container.appendChild(tip);
+    }
+
+    /* ---------- 请求统计 ---------- */
+
+    function renderStats() {
+      const container = $('statsList');
+
+      container.replaceChildren();
+
+      function add(label, value) {
+        const row = document.createElement('div');
+
+        row.className = 'statrow';
+
+        const a = document.createElement('span');
+        const b = document.createElement('span');
+
+        a.textContent = label;
+        b.textContent = String(value);
+
+        row.append(a, b);
+
+        container.appendChild(row);
+      }
+
+      const s = state.stats;
+
+      add('匹配请求', s.matched);
+      add('已替换', s.rewritten);
+      add('未变化', s.unchanged);
+      add('PCDN 请求', s.pcdn);
+      add('镜像请求', s.mirror);
+      add('Fetch 请求', s.fetch);
+      add('XHR 请求', s.xhr);
+
+      add(
+        '替换比例',
+        s.matched
+          ? (s.rewritten / s.matched * 100).toFixed(1) + '%'
+          : '0%'
+      );
+
+      add(
+        '本次测速读取量',
+        (state.downloaded / MiB).toFixed(2) + ' MiB'
+      );
+
+      add(
+        '已勾选测速节点',
+        `${state.selected.size} 个`
+      );
+
+      add(
+        '原始域名',
+        parseUrl(state.lastUrl)?.host || '暂无'
+      );
+
+      add(
+        '目标域名',
+        parseUrl(state.lastRewritten)?.host || '暂无'
+      );
+
+      for (const [host, count] of Object.entries(s.sources)) {
+        add(host, count + ' 次');
+      }
+    }
+
+    /* ---------- UI 刷新 ---------- */
+
+    function render() {
+      if ($('panel').hidden) return;
+
+      const testing = state.testing;
+      const activeHost = state.enabled
+        ? state.manual
+        : '';
+
+      $('enabled').checked = state.enabled;
+
+      $('status').textContent = !state.enabled
+        ? '● 已关闭'
+        : testing
+          ? '● 测速中'
+          : '● 运行中';
+
+      $('status').style.color = !state.enabled
+        ? '#95a3ba'
+        : testing
+          ? '#ffc666'
+          : '#42dba0';
+
+      $('node').textContent =
+        SERVERS[activeHost] || '原始 CDN';
+
+      $('hostname').textContent = activeHost
+        ? activeHost + CONFIG.targetDomain
+        : !state.enabled
+          ? 'CDN 替换已关闭'
+          : parseUrl(state.lastUrl)?.host ||
+            '等待媒体请求';
+
+      $('mode').textContent = !state.enabled
+        ? '已关闭'
+        : state.manual
+          ? '手动锁定'
+          : '未锁定';
+
+      $('mode').style.color = activeHost
+        ? '#ff91b0'
+        : '#35baf6';
+
+      $('mode').style.background = activeHost
+        ? '#482531'
+        : '#123b53';
+
+      $('server').value = state.manual || '';
+      $('server').disabled = !state.enabled;
+
+      $('path').value = state.pathMode;
+      $('path').disabled = testing;
+
+      $('reset').disabled =
+        testing ||
+        (!state.results.length && !state.downloaded);
+
+      $('save').disabled = testing;
+      $('defaults').disabled = testing;
+
+      for (const input of Object.values(inputs)) {
+        input.disabled = testing;
+      }
+
+      $('anomaly').disabled = testing;
+
+      $('retest').disabled = !state.enabled;
+
+      $('retest').textContent = testing
+        ? '停止测速'
+        : state.selected.size
+          ? `开始测速 (${state.selected.size})`
+          : '开始测速';
+
+      $('retest').className = testing
+        ? 'btn stop'
+        : 'btn primary';
+
+      $('progress').hidden = !testing;
+
+      $('progressText').textContent =
+        `${state.progress || '准备测速'} · ` +
+        `${(state.downloaded / MiB).toFixed(1)} MiB`;
+
+      const completed = state.results.length;
+
+      $('progressBar').style.width = state.testCount
+        ? `${Math.min(100, completed / state.testCount * 100)}%`
+        : '0%';
+
+      // 顶部指标只显示当前播放节点的实测数据
+      // 不以排行榜第一名冒充当前播放节点
+      const result = state.results.find(
+        item => item.节点 === activeHost
+      );
+
+      $('speed').textContent =
+        typeof result?.速度_MB每秒 === 'number'
+          ? result.速度_MB每秒.toFixed(2)
+          : '—';
+
+      $('bandwidth').textContent =
+        typeof result?.等效带宽_Mbps === 'number'
+          ? result.等效带宽_Mbps.toFixed(1)
+          : '—';
+
+      $('stability').textContent =
+        result?.稳定性 ?? '—';
+
+      $('speed').style.color =
+        result?.可信度 === '异常速度'
+          ? '#fb7299'
+          : result?.可信度 === '采样不足'
+            ? '#ffc666'
+            : '#35baf6';
+
+      $('summary').textContent =
+        `匹配 ${state.stats.matched}` +
+        ` · 替换 ${state.stats.rewritten}`;
+
+      $('trafficTotal').textContent =
+        `测速 ${(state.downloaded / MiB).toFixed(1)} MiB`;
+
+      const selectionKey = [
+        getSelected().join(','),
+        state.manual,
+        state.enabled,
+        state.testing,
+        state.currentTestHost,
+      ].join('|');
+
+      if (lastSelection !== selectionKey) {
+        updateSelection();
+      }
+
+      if (
+        $('rankDetails').open &&
+        (
+          lastResults !== state.results ||
+          lastManual !== state.manual
+        )
+      ) {
+        lastResults = state.results;
+        lastManual = state.manual;
+
+        renderRank();
+      }
+
+      const statsKey = [
+        state.stats.matched,
+        state.downloaded,
+        state.selected.size,
+      ].join('|');
+
+      if (
+        $('statsDetails').open &&
+        lastStats !== statsKey
+      ) {
+        lastStats = statsKey;
+        renderStats();
+      }
+    }
+
+    /* ---------- UI 操作 ---------- */
+
+    $('enabled').onchange = event => {
+      if (event.target.checked) {
+        api.enable();
+        notify('CDN 替换已开启');
+      } else {
+        api.disable();
+        notify('已关闭替换，使用原始 CDN');
+      }
+
+      render();
+    };
+
+    $('server').onchange = event => {
+      const value = event.target.value;
+
+      if (value) {
+        api.set(value);
+        notify('已锁定：' + SERVERS[value]);
+      } else {
+        api.original();
+        notify('已恢复原始 CDN');
+      }
+
+      lastResults = null;
+      render();
+    };
+
+    $('path').onchange = event => {
+      api.path(event.target.value);
+      notify('路径设置已保存');
+      render();
+    };
+
+    /* ---------- 开始或停止手动测速 ---------- */
+
+    $('retest').onclick = async () => {
+      if (state.testing) {
+        api.stop();
+
+        notify('已停止测速，保留已完成结果');
+
+        render();
+        return;
+      }
+
+      if (!state.enabled) {
+        notify('请先开启 CDN 替换', true);
+        return;
+      }
+
+      if (!state.selected.size) {
+        $('testDetails').open = true;
+
+        notify('请先勾选需要测速的节点', true);
+
+        updateSelection();
+
+        requestAnimationFrame(() => {
+          $('testDetails').scrollIntoView({
+            block: 'nearest',
+            behavior: 'smooth',
+          });
+        });
+
+        return;
+      }
+
+      if (!hit(state.lastUrl)) {
+        notify('请先播放视频，再进行测速', true);
+        return;
+      }
+
+      try {
+        const task = api.test();
+
+        const generation = state.generation;
+
+        $('testDetails').open = false;
+        $('rankDetails').open = true;
+
+        $('notice').hidden = true;
+
+        lastResults = null;
+        lastStats = '';
+
+        render();
+
+        const result = await task;
+
+        if (
+          generation !== state.generation ||
+          !result
+        ) return;
+
+        notify(
+          `测速完成：${result.measured}/${result.total} 个，` +
+          `正常 ${result.trusted} 个，` +
+          `失败 ${result.failed} 个。` +
+          '当前播放节点未改变。',
+          !result.measured
+        );
+
+      } catch (e) {
+        warn('测速发生异常:', e);
+        notify('测速发生异常', true);
+
+      } finally {
+        lastResults = null;
+        lastStats = '';
+
+        render();
+      }
+    };
+
+    $('reset').onclick = () => {
+      if (api.reset()) {
+        notify('测速结果已清空');
+
+        lastResults = null;
+        lastStats = '';
+
+        render();
+      }
+    };
+
+    $('rankDetails').ontoggle = () => {
+      if ($('rankDetails').open) {
+        renderRank();
+      }
+    };
+
+    $('statsDetails').ontoggle = () => {
+      if ($('statsDetails').open) {
+        renderStats();
+      }
+    };
+
+    $('testDetails').ontoggle = () => {
+      if ($('testDetails').open) {
+        updateSelection();
+      }
+    };
+
+    /* ---------- 显示和关闭 ---------- */
+
+    function openPanel() {
+      $('panel').hidden = false;
+      $('launcher').hidden = true;
+
+      render();
+
+      clearInterval(refreshTimer);
+
+      refreshTimer = setInterval(() => {
+        if (!document.hidden) render();
+      }, 500);
+    }
+
+    function closePanel() {
+      $('panel').hidden = true;
+      $('launcher').hidden = false;
+
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+
+    $('launcher').onclick = openPanel;
+    $('close').onclick = closePanel;
+
+    root.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        if ($('testDetails').open) {
+          $('testDetails').open = false;
+        } else {
+          closePanel();
+        }
+      }
+
+      event.stopPropagation();
+    });
+
+    root.addEventListener('keyup', event => {
+      event.stopPropagation();
+    });
+
+    if (typeof GM_registerMenuCommand === 'function') {
+      try {
+        GM_registerMenuCommand(
+          '🎛️ 打开 BiliCDN 控制面板',
+          openPanel
+        );
+
+        GM_registerMenuCommand(
+          '☑️ 勾选测速节点',
+          () => {
+            openPanel();
+
+            $('testDetails').open = true;
+
+            updateSelection();
+
+            requestAnimationFrame(() => {
+              $('testDetails').scrollIntoView({
+                block: 'nearest',
+                behavior: 'smooth',
+              });
+            });
+          }
+        );
+      } catch (e) {}
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener(
+      'DOMContentLoaded',
+      createPanel,
+      { once: true }
+    );
+  } else {
+    createPanel();
+  }
 
   log(
-    '✅ v1.3.0 已加载',
-    '|',
+    `✅ BiliCDN v${VERSION} 已加载`,
     api.mode,
-    '|',
-    state.enabled ? '已启用' : '已关闭'
+    `签约带宽 ${CONFIG.bandwidthMbps} Mbps`,
+    '仅手动测速'
   );
-
-  log('输入 __biliCdn.help() 查看全部命令');
 
 })();
