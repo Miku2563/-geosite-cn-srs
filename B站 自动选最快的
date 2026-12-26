@@ -1,0 +1,325 @@
+
+// ==UserScript==
+// @name         Bilibili CDN 强制替换 + 自动测速
+// @namespace    https://greasyfork.org/
+// @version      1.2.0
+// @description  强制把 B 站分片请求替换为测速最快的镜像节点，支持 mcdn/随机子域 PCDN、自定义端口、/v1/resource 路径自动适配
+// @author       you
+// @match        *://*.bilibili.com/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
+// @run-at       document-start
+// @license      MIT
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const W = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+
+  /* ============ 可调参数 ============ */
+  const CONFIG = {
+    enabled: true,
+    testSize: 64 * 1024,
+    testTimeout: 3000,
+    cacheTTL: 6 * 60 * 60 * 1000,
+    maxRetry: 3,
+    targetDomain: '.bilivideo.com',
+    forceHttps: true,
+  };
+
+  /* ============ 候选镜像节点 ============ */
+  const SERVERS = {
+    'upos-sz-mirrorali':    '阿里云',
+    'upos-sz-mirroralib':   '阿里云B',
+    'upos-sz-mirrorcos':    '腾讯云',
+    'upos-sz-mirrorcosb':   '腾讯云B',
+    'upos-sz-mirrorhw':     '华为云',
+    'upos-sz-mirrorhwb':    '华为云B',
+    'upos-sz-mirrorbos':    '百度云',
+    'upos-sz-mirror08c':    '08C',
+    'upos-sz-mirror08h':    '08H',
+    'upos-sz-estgoss':      '阿里云ESTG',
+    'cn-hbwh-fx-bcache-07': '湖北',
+    'cn-sccd-fx-01-06':     '成都B',
+    'cn-sccd-fx-01-03':     '成都',
+  };
+
+  /* ============ 第三方 PCDN 域名（可自行追加） ============ */
+  const PCDN_DOMAINS = [
+    'mountaintoys.cn',
+  ];
+
+  const KEY_HOST = 'bili_cdn_best_host_v3';
+  const KEY_TS   = 'bili_cdn_best_ts_v3';
+  const KEY_VAR  = 'bili_cdn_variant_v3';
+
+  /* ============ 存储 ============ */
+  const store = {
+    get(k, d) {
+      try { if (typeof GM_getValue === 'function') return GM_getValue(k, d); } catch (e) {}
+      try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) {}
+      return d;
+    },
+    set(k, v) {
+      try { if (typeof GM_setValue === 'function') return GM_setValue(k, v); } catch (e) {}
+      try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {}
+    },
+  };
+
+  /* ============ 状态 ============ */
+  const state = { bestHost: '', variant: 'keep', done: false, testing: false, attempts: 0 };
+
+  (function initCache() {
+    const host = store.get(KEY_HOST, '');
+    const ts   = store.get(KEY_TS, 0) || 0;
+    const vari = store.get(KEY_VAR, 'keep');
+    if (host && SERVERS[host]) {
+      state.bestHost = host;
+      state.variant = (vari === 'strip') ? 'strip' : 'keep';
+      if (Date.now() - ts < CONFIG.cacheTTL) state.done = true;
+    }
+  })();
+
+  /* ============ 域名分类 ============ */
+
+  // 认识三类 host：
+  //   upos-sz-mirrorali.bilivideo.com        -> 镜像（可替换）
+  //   mcdn.bilivideo.cn / xx.mcdn.bilivideo.cn -> B 站 PCDN（可替换）
+  //   xxx.mountaintoys.cn                    -> 第三方 PCDN（可替换）
+  function classifyHost(hostname) {
+    const h = hostname.toLowerCase();
+
+    const m = /^(.+)\.bilivideo\.(?:com|cn)$/.exec(h);
+    if (m) {
+      const labels = m[1].split('.');
+      if (labels.length === 1 && Object.prototype.hasOwnProperty.call(SERVERS, labels[0])) {
+        return { kind: 'mirror', first: labels[0] };
+      }
+      // 关键：任何一级标签是 mcdn / mcdn1 / mcdn2 都算 PCDN
+      if (labels.some((l) => /^mcdn\d*$/i.test(l))) {
+        return { kind: 'pcdn', first: labels[0] };
+      }
+      return null;                       // 其它子域（boss. 等）不动
+    }
+
+    for (let i = 0; i < PCDN_DOMAINS.length; i++) {
+      const d = PCDN_DOMAINS[i];
+      if (h === d || (h.length > d.length && h.slice(-d.length - 1) === '.' + d)) {
+        return { kind: 'pcdn', first: h.split('.')[0] };
+      }
+    }
+    return null;
+  }
+
+  /* ============ URL 解析 / 重写 ============ */
+
+  function parseUrl(raw) {
+    let url;
+    try { url = new URL(raw, location.href); } catch (e) { return null; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return { url, host: url.hostname.toLowerCase() };
+  }
+
+  function hit(raw) {
+    if (typeof raw !== 'string' || raw.length < 12) return null;
+    let maybe = raw.indexOf('bilivideo.') !== -1;
+    if (!maybe) {
+      for (let i = 0; i < PCDN_DOMAINS.length; i++) {
+        if (raw.indexOf(PCDN_DOMAINS[i]) !== -1) { maybe = true; break; }
+      }
+    }
+    if (!maybe) return null;
+
+    const info = parseUrl(raw);
+    if (!info) return null;
+    const cls = classifyHost(info.host);
+    return cls ? { info, cls } : null;
+  }
+
+  // variant: 'keep' 保留原路径 | 'strip' 去掉 PCDN 专用的 /v1/resource 前缀
+  function buildCandidateUrl(origUrl, host, variant) {
+    const u = new URL(origUrl.href);
+    if (CONFIG.forceHttps) u.protocol = 'https:';
+    u.hostname = host + CONFIG.targetDomain;
+    u.port = '';                                   // 剥掉 :8021 / :8082
+    if (variant === 'strip') {
+      u.pathname = u.pathname.replace(/^\/v1\/resource(?=\/)/i, '');
+    }
+    return u.href;
+  }
+
+  function variantsFor(info) {
+    const p = info.url.pathname || '';
+    // 有 /v1/resource 前缀就先试去掉，失败再试原样
+    return /^\/v1\/resource\//i.test(p) ? ['strip', 'keep'] : ['keep'];
+  }
+
+  function rewrite(raw) {
+    if (!CONFIG.enabled || !state.bestHost) return raw;
+    const h = hit(raw);
+    if (!h) return raw;
+    try {
+      const out = buildCandidateUrl(h.info.url, state.bestHost, state.variant);
+      return out === raw ? raw : out;
+    } catch (e) {
+      return raw;
+    }
+  }
+
+  /* ============ 测速 ============ */
+
+  const origFetch = W.fetch.bind(W);
+
+  async function measure(host, origUrl, variant, size, timeout) {
+    const href = buildCandidateUrl(origUrl, host, variant);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    const t0 = performance.now();
+    let received = 0;
+
+    try {
+      const res = await origFetch(href, {
+        method: 'GET',
+        headers: { Range: `bytes=0-${size - 1}` },
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
+      if (!res || !res.ok) return null;
+
+      const reader = res.body && res.body.getReader ? res.body.getReader() : null;
+      if (reader) {
+        while (received < size) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += value.byteLength;
+          if (performance.now() - t0 > timeout) break;
+        }
+        try { reader.cancel(); } catch (e) {}
+      } else {
+        const buf = await res.arrayBuffer();
+        received = buf.byteLength;
+      }
+
+      const elapsed = performance.now() - t0;
+      if (received <= 0 || elapsed <= 0) return null;
+      return { host, variant, received, elapsed, score: received / elapsed };
+    } catch (e) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function startTest(info) {
+    if (state.testing || state.done || !CONFIG.enabled) return;
+    state.testing = true;
+    state.attempts++;
+
+    const hosts = Object.keys(SERVERS);
+    const variants = variantsFor(info);
+    let picked = null;
+
+    try {
+      for (let vi = 0; vi < variants.length && !picked; vi++) {
+        const variant = variants[vi];
+        const results = await Promise.all(
+          hosts.map((h) => measure(h, info.url, variant, CONFIG.testSize, CONFIG.testTimeout))
+        );
+        const valid = results.filter(Boolean).sort((a, b) => b.score - a.score);
+        if (valid.length) picked = { best: valid[0], variant, count: valid.length };
+      }
+    } catch (e) { /* ignore */ }
+
+    if (picked) {
+      state.bestHost = picked.best.host;
+      state.variant  = picked.variant;
+      state.done     = true;
+      store.set(KEY_HOST, state.bestHost);
+      store.set(KEY_VAR, state.variant);
+      store.set(KEY_TS, Date.now());
+      console.log(
+        `[BiliCDN] 最优节点: ${state.bestHost} (${SERVERS[state.bestHost] || '未知'}) ` +
+        `路径模式: ${state.variant}，≈ ${picked.best.score.toFixed(1)} KB/ms，` +
+        `可用 ${picked.count}/${hosts.length}`
+      );
+    } else {
+      if (state.attempts >= CONFIG.maxRetry) state.done = true;
+      console.warn('[BiliCDN] 全部节点/模式均不可用，沿用原 CDN');
+    }
+
+    state.testing = false;
+  }
+
+  function intercept(raw) {
+    if (!CONFIG.enabled) return raw;
+
+    if (!state.done && !state.testing && !(navigator.connection && navigator.connection.saveData)) {
+      try {
+        const h = hit(raw);
+        if (h) startTest(h.info);
+      } catch (e) {}
+    }
+    return rewrite(raw);
+  }
+
+  /* ============ 拦截 fetch ============ */
+  W.fetch = function (input, init) {
+    try {
+      if (typeof input === 'string' || input instanceof URL) {
+        const s = String(input);
+        const r = intercept(s);
+        if (r !== s) input = r;
+      } else if (typeof Request !== 'undefined' && input instanceof Request) {
+        const r = intercept(input.url);
+        if (r !== input.url) {
+          try { input = new Request(r, input); } catch (e) {}
+        }
+      }
+    } catch (e) {}
+    return origFetch(input, init);
+  };
+
+  /* ============ 拦截 XMLHttpRequest ============ */
+  const origOpen = W.XMLHttpRequest.prototype.open;
+  W.XMLHttpRequest.prototype.open = function (method, url) {
+    try {
+      if (typeof url === 'string' && hit(url)) {
+        const args = Array.prototype.slice.call(arguments);
+        args[1] = intercept(url);
+        return origOpen.apply(this, args);
+      }
+    } catch (e) {}
+    return origOpen.apply(this, arguments);
+  };
+
+  /* ============ 调试入口 ============ */
+  try {
+    W.__biliCdn = {
+      get best() { return state.bestHost; },
+      get variant() { return state.variant; },
+      reset() {
+        store.set(KEY_HOST, ''); store.set(KEY_TS, 0); store.set(KEY_VAR, 'keep');
+        state.bestHost = ''; state.variant = 'keep'; state.done = false; state.attempts = 0;
+        console.log('[BiliCDN] 缓存已清空，下一次媒体请求将重新测速');
+      },
+      async retest(url) {
+        const info = parseUrl(url || location.href);
+        if (!info) return console.warn('[BiliCDN] 无法解析 URL');
+        state.done = false; state.bestHost = ''; state.attempts = 0;
+        await startTest(info);
+        return { host: state.bestHost, variant: state.variant };
+      },
+      classify(url) {
+        const info = parseUrl(url);
+        return info ? classifyHost(info.host) : null;
+      },
+      preview(url) {
+        const info = parseUrl(url);
+        if (!info || !state.bestHost) return null;
+        return buildCandidateUrl(info.url, state.bestHost, state.variant);
+      },
+    };
+  } catch (e) {}
+})();
