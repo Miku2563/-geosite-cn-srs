@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         B站 CDN 智能优选 - 仅视频流重定向
+// @name         B站 CDN 多线路并行加速
 // @namespace    local.bili.video.cdn
-// @version      1.0.1
-// @description  DASH视频流串行测速、自动选择最快CDN，不修改音频线路，支持4483和8082端口
+// @version      4.0.0
+// @description  官方DASH多线路并行分片、动态调度、流式返回、自动故障切换、右键全局首选
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
 // @grant        none
@@ -13,122 +13,123 @@
 (() => {
     'use strict';
 
-    if (
-        window.top !== window.self ||
-        window[Symbol.for('bili.video.cdn.v1')]
-    ) return;
+    const FLAG = Symbol.for('bili.video.cdn.v4');
 
-    window[Symbol.for('bili.video.cdn.v1')] = true;
+    if (window.top !== window.self || window[FLAG]) return;
+    window[FLAG] = true;
 
-    // ============================================================
-    // CDN 节点列表
-    // ============================================================
+    // ==================== 固定节点 ====================
 
     const nodes = [
         ['upos-sz-mirrorali',    '阿里云'],
         ['upos-sz-mirroralib',   '阿里云B'],
         ['upos-sz-mirrorcos',    '腾讯云'],
         ['upos-sz-mirrorcosb',   '腾讯云B'],
-        ['upos-sz-mirrorhw',     '华为云'],
+        ['cn-hbyc-ct-01-02',     '湖北宜昌CT'],
         ['upos-sz-mirrorhwb',    '华为云B'],
-        ['upos-sz-mirrorbos',    '百度云'],
+        ['cn-hbyc-ct-01-05',     '湖北宜昌CT5'],
         ['upos-sz-mirror08c',    '08C'],
         ['upos-sz-mirror08h',    '08H'],
         ['upos-sz-estgoss',      '阿里云ESTG'],
         ['upos-sz-estgcos',      '腾讯云ESTG'],
         ['cn-hbwh-fx-bcache-07', '湖北'],
         ['cn-sccd-fx-01-06',     '成都B'],
-        ['cn-sccd-fx-01-03',     '成都']
+        ['cn-sccd-fx-01-03',     '成都'],
+        ['cn-sccd-ct-02-13',     '成都CT'],
+        ['upos-sz-mirrorzos',    'ZOSCT']
     ].map(([id, name]) => ({
-        id,
-        name,
-        host: id + '.bilivideo.com'
+        id: id + '.bilivideo.com',
+        name
     }));
 
-    // 保存原始 Fetch，避免测速请求被自身拦截
-
+    const fixedCount = nodes.length;
+    const KEY = 'bili.video.cdn.v3.settings';
     const rawFetch = window.fetch.bind(window);
-    const prefix = 'bili.video.cdn.v1.';
 
-    // ============================================================
-    // 设置存储
-    // ============================================================
+    // ==================== 设置 ====================
 
-    function load(k) {
-        try {
-            return JSON.parse(localStorage.getItem(prefix + k));
-        } catch {
-            return null;
-        }
-    }
+    let saved = {};
+    let temporary = false;
 
-    let volatile = false;
-
-    function save(k, v) {
-        try {
-            localStorage.setItem(prefix + k, JSON.stringify(v));
-        } catch {
-            volatile = true;
-        }
-    }
-
-    const bounded = (x, d, m) =>
-        Number.isFinite(+x)
-            ? Math.min(m, Math.max(1, Math.round(+x)))
-            : d;
-
-    const saved = load('settings') || {};
+    try {
+        saved = JSON.parse(localStorage.getItem(KEY)) || {};
+    } catch {}
 
     const cfg = {
-        // 默认每个节点测速6秒，最大60秒
-        seconds: bounded(saved.seconds, 6, 60),
+        ids: Array.isArray(saved.ids)
+            ? [...new Set(saved.ids)]
+            : nodes.map(n => n.id),
 
-        // 默认缓存30分钟，最大1440分钟
-        minutes: bounded(saved.minutes, 30, 1440),
+        preferred: typeof saved.preferred === 'string'
+            ? saved.preferred : '',
 
-        // 换视频自动重测，默认关闭
-        change: saved.change === true,
+        parallel: saved.parallel === true,
 
-        // 默认全部节点勾选
-        ids: nodes
-            .filter(n =>
-                !Array.isArray(saved.ids) ||
-                saved.ids.includes(n.id)
-            )
-            .map(n => n.id)
+        workers: [2, 3, 4].includes(saved.workers)
+            ? saved.workers : 3,
+
+        chunk: [256, 512, 1024, 2048].includes(saved.chunk)
+            ? saved.chunk : 512,
+
+        minimum: [1, 2, 4, 8].includes(saved.minimum)
+            ? saved.minimum : 2
     };
 
-    const signature = () =>
-        JSON.stringify([cfg.seconds, cfg.ids]);
+    function save() {
+        try {
+            localStorage.setItem(KEY, JSON.stringify(cfg));
+            temporary = false;
+        } catch {
+            temporary = true;
+        }
+    }
 
-    // ============================================================
-    // 运行状态
-    // ============================================================
+    // ==================== 运行状态 ====================
 
-    let cache = load('result');
+    const videos = new Map();
+    const denied = new Set();
+    const failed = new Map();
+    const passed = new Set();
+
+    // 正在执行的并行下载任务
+    const jobs = new Set();
+
+    // 当前各线路正在处理的分片数量
+    const busy = new Map();
+
+    let track = null;
+    let active = null;
+    let generation = 0;
     let message = '等待 DASH 视频';
     let draw = () => {};
-    let sample = '';
-    let active = null;
-    let queued = false;
-    let attempted = false;
-    let expiry;
 
-    // 已确认的视频轨道
-    const videos = new Map();
+    let renderPending = false;
 
-    // 音频、混流及禁止处理的资源
-    const denied = new Set();
+    function refresh() {
+        if (renderPending) return;
 
-    // 不可用CDN
-    const bad = new Set();
+        renderPending = true;
 
-    // 当前测速结果
-    const readings = new Map();
+        requestAnimationFrame(() => {
+            renderPending = false;
+            draw();
+        });
+    }
 
-    // ============================================================
-    // URL 解析
-    // ============================================================
+    function working(v, delta) {
+        const count = (busy.get(v.host) || 0) + delta;
+
+        if (count > 0) {
+            busy.set(v.host, count);
+        } else {
+            busy.delete(v.host);
+        }
+
+        refresh();
+    }
+
+    const list = x =>
+        Array.isArray(x) ? x : x ? [x] : [];
 
     function url(s) {
         try {
@@ -138,57 +139,45 @@
         }
     }
 
-    function media(s) {
+    function nameOf(id) {
+        return nodes.find(n => n.id === id)?.name ||
+            id.replace(/\.bilivideo\.(com|cn)$/, '');
+    }
 
+    function discover(host) {
+        if (nodes.some(n => n.id === host)) return;
+
+        nodes.push({
+            id: host,
+            name: host
+                .replace(/\.bilivideo\.(com|cn)$/, '')
+                .replace(/\.edge\.mountaintoys\.cn$/, '')
+        });
+    }
+
+    // ==================== 官方地址识别 ====================
+
+    function media(s) {
         if (typeof s !== 'string') return null;
 
         const u = url(s);
 
         if (
             !u ||
-            !/^https?:$/.test(u.protocol) ||
+            u.protocol !== 'https:' ||
             u.username ||
             u.password
-        ) {
-            return null;
-        }
-
-        /*
-         * 支持以下来源及其子域名：
-         *
-         * bilivideo.com
-         * bilivideo.cn
-         * mcdn.bilivideo.cn
-         * mountaintorys.cn
-         * mountaintoys.cn
-         * edge.mountaintoys.cn
-         */
+        ) return null;
 
         if (
-            !/(^|\.)(?:bilivideo\.(?:com|cn)|mountaintorys\.cn|mountaintoys\.cn)$/
+            !/(^|\.)(bilivideo\.(com|cn)|mountaintoys\.cn|mountaintorys\.cn)$/
                 .test(u.hostname)
-        ) {
-            return null;
-        }
-
-        // 支持默认端口、8082、4483
+        ) return null;
 
         if (
             u.port &&
-            u.port !== '8082' &&
-            u.port !== '4483'
-        ) {
-            return null;
-        }
-
-        /*
-         * 支持：
-         *
-         * /upgcxcode/...
-         * /v1/resource/upgcxcode/...
-         *
-         * 自动去掉 /v1/resource
-         */
+            !['8082', '4483'].includes(u.port)
+        ) return null;
 
         const m = u.pathname.match(
             /^(?:\/v1\/resource)?(\/upgcxcode\/.+)$/
@@ -196,43 +185,34 @@
 
         if (!m) return null;
 
-        // 不通过 URLSearchParams 重建查询参数
-        // 避免签名参数被重新编码
-
-        const key = u.href.split('#')[0];
-        const q = key.indexOf('?');
-
+        // 官方原始完整地址，不修改签名、路径和端口
         return {
-            key,
-            path: m[1],
-            tail: m[1] + (q < 0 ? '' : key.slice(q))
+            key: u.href.split('#')[0],
+            host: u.hostname,
+            port: u.port,
+            path: m[1]
         };
     }
 
-    // 构建新的 CDN 地址
-    // 不保留原始来源端口
+    function addresses(t) {
+        const map = new Map();
 
-    const target = (n, v) =>
-        'https://' + n.host + v.tail;
-
-    // ============================================================
-    // DASH 视频、音频轨道识别
-    // ============================================================
-
-    function tracks(t) {
-        return [
+        for (const s of [
             t?.baseUrl,
             t?.base_url,
             t?.url,
-            t?.backupUrl,
-            t?.backup_url
-        ]
-            .flat()
-            .map(media)
-            .filter(Boolean);
+            ...list(t?.backupUrl),
+            ...list(t?.backup_url)
+        ]) {
+            const v = media(s);
+            if (v) map.set(v.key, v);
+        }
+
+        return [...map.values()];
     }
 
-    function video(t) {
+    function isVideo(t) {
+        if (!t) return false;
 
         const mime = String(
             t.mimeType || t.mime_type || ''
@@ -242,128 +222,23 @@
             t.codecs || t.codec || ''
         ).trim();
 
-        // MIME 必须是视频类型
-
         if (
             mime &&
             !/^video\/(mp4|webm)(;|$)/.test(mime)
-        ) {
-            return false;
-        }
-
-        // 支持 AVC / HEVC / AV1 / VP9 / 杜比视界
+        ) return false;
 
         if (
             codec &&
             !/^(avc[13]|hev1|hvc1|av01|vp0?9|dvhe|dvh1)(\.[\w.]+)?$/i
                 .test(codec)
-        ) {
-            return false;
-        }
-
-        // 无法确认的不处理
-        // 包含音频编码信息的不处理
+        ) return false;
 
         return !!(mime || codec) &&
             !t.audioCodec &&
             !t.audio_codec;
     }
 
-    const list = x =>
-        Array.isArray(x) ? x : x ? [x] : [];
-
-    function inspect(json) {
-
-        try {
-
-            syncPage();
-
-            const candidates = [];
-
-            const sources = [
-                json,
-                json?.data,
-                json?.result,
-                json?.data?.video_info,
-                json?.result?.video_info,
-                json?.video_info
-            ];
-
-            for (const r of sources) {
-
-                if (!r) continue;
-
-                const d = r.dash;
-
-                // 明确排除音频、FLAC、杜比音频和混流
-
-                const blocked = [
-                    ...list(r.durl),
-                    ...list(d?.audio),
-                    ...list(d?.dolby?.audio),
-                    ...list(d?.flac?.audio)
-                ];
-
-                for (const t of blocked) {
-                    for (const v of tracks(t)) {
-                        denied.add(v.path);
-                    }
-                }
-
-                if (!Array.isArray(d?.video)) continue;
-
-                // 仅登记 DASH video 中确认的视频轨道
-
-                for (const t of d.video) {
-
-                    if (!t) continue;
-
-                    const ok = video(t);
-
-                    for (const v of tracks(t)) {
-
-                        if (ok) {
-                            candidates.push(v);
-                        } else {
-                            denied.add(v.path);
-                        }
-                    }
-                }
-            }
-
-            for (const v of candidates) {
-
-                if (!denied.has(v.path)) {
-                    videos.set(v.key, v);
-                }
-            }
-
-            // 如果之前登记的资源被确认为音频，立即停止
-
-            if (
-                sample &&
-                denied.has(videos.get(sample)?.path)
-            ) {
-                sample = '';
-                stop();
-            }
-
-            const first = candidates.find(
-                v => !denied.has(v.path)
-            );
-
-            if (first) {
-                sample = first.key;
-                auto();
-            }
-
-        } catch {
-            // JSON解析失败时保持原始线路
-        }
-    }
-
     function play(s) {
-
         const u = url(s);
 
         return !!u &&
@@ -371,818 +246,933 @@
             /\/playurl\/?$/i.test(u.pathname);
     }
 
-    // ============================================================
-    // 监听页面初始播放信息
-    // ============================================================
-
-    function watchInfo() {
-
-        try {
-
-            const k = '__playinfo__';
-
-            const desc =
-                Object.getOwnPropertyDescriptor(window, k);
-
-            let value = window[k];
-
-            if (
-                !desc ||
-                (desc.configurable && desc.writable)
-            ) {
-
-                Object.defineProperty(window, k, {
-
-                    configurable: true,
-
-                    enumerable: desc?.enumerable ?? true,
-
-                    get() {
-                        return value;
-                    },
-
-                    set(x) {
-                        value = x;
-                        inspect(x);
-                    }
-                });
-            }
-
-            inspect(value);
-
-        } catch {
-            // 保持原页面正常运行
-        }
-    }
-
-    // ============================================================
-    // 测速缓存管理
-    // ============================================================
-
-    function valid() {
-
-        return cache?.sig === signature() &&
-            Array.isArray(cache.rows) &&
-            cache.time <= Date.now() &&
-            Date.now() - cache.time <
-                cfg.minutes * 60000;
-    }
-
-    function best() {
-
-        if (!valid()) return null;
-
-        for (const row of cache.rows) {
-
-            const n = nodes.find(n =>
-                n.id === row.id &&
-                cfg.ids.includes(n.id) &&
-                !bad.has(n.id)
-            );
-
-            if (n && row.bytes > 0) {
-                return n;
-            }
-        }
-
-        return null;
-    }
-
-    // 标记当前不可用节点
-
-    function mark(n) {
-        bad.add(n.id);
-        draw();
-    }
-
-    function arm() {
-
-        clearTimeout(expiry);
-
-        if (valid()) {
-
-            expiry = setTimeout(() => {
-
-                attempted = false;
-                draw();
-
-            }, Math.max(
-                1,
-                cache.time +
-                cfg.minutes * 60000 -
-                Date.now() + 10
-            ));
-        }
-    }
-
-    // ============================================================
-    // 视频切换检测
-    // 不使用DOM轮询
-    // ============================================================
+    // ==================== 视频切换 ====================
 
     function page() {
-
-        return location.pathname +
-            '?p=' +
-            (
-                new URL(location.href)
-                    .searchParams.get('p') || '1'
-            );
+        return location.pathname + '?p=' +
+            (new URL(location.href).searchParams.get('p') || '1');
     }
 
-    let current = page();
+    let currentPage = page();
+
+    function cancelJobs() {
+        for (const job of [...jobs]) {
+            job.cancel(
+                new DOMException('视频已切换', 'AbortError')
+            );
+        }
+    }
 
     function syncPage() {
+        const next = page();
 
-        const k = page();
+        if (next === currentPage) return;
 
-        if (k === current) return;
+        currentPage = next;
+        generation++;
 
-        current = k;
+        cancelJobs();
 
         videos.clear();
         denied.clear();
+        failed.clear();
+        passed.clear();
 
-        sample = '';
+        nodes.splice(fixedCount);
 
-        stop();
-
-        attempted = false;
-
-        if (cfg.change) {
-
-            cache = null;
-
-            save('result', null);
-
-            bad.clear();
-        }
-
+        track = null;
+        active = null;
         message = '等待新视频';
 
-        draw();
+        refresh();
     }
 
-    // ============================================================
-    // 视频线路重定向决策
-    // ============================================================
+    // ==================== DASH 解析 ====================
 
-    function route(s) {
+    function inspect(json) {
+        try {
+            syncPage();
 
-        syncPage();
+            const groups = [];
 
-        const v = videos.get(
-            url(s)?.href.split('#')[0]
-        );
+            for (const r of [
+                json,
+                json?.data,
+                json?.result,
+                json?.video_info,
+                json?.data?.video_info,
+                json?.result?.video_info
+            ]) {
+                if (!r) continue;
 
-        // 非视频白名单一律不修改
+                const d = r.dash;
 
-        if (!v || denied.has(v.path)) {
-            return null;
-        }
+                // 排除音频、FLAC、杜比音频、混流
+                for (const t of [
+                    ...list(r.durl),
+                    ...list(d?.audio),
+                    ...list(d?.dolby?.audio),
+                    ...list(d?.flac?.audio)
+                ]) {
+                    for (const v of addresses(t)) {
+                        denied.add(v.path);
+                    }
+                }
 
-        if (!valid() && !active) {
-            sample = v.key;
-            auto();
-        }
+                for (const t of list(d?.video)) {
+                    const lines = addresses(t);
 
-        const n = best();
+                    if (isVideo(t)) {
+                        groups.push(lines);
+                    } else {
+                        for (const v of lines) {
+                            denied.add(v.path);
+                        }
+                    }
+                }
+            }
 
-        if (!n || target(n, v) === v.key) {
-            return null;
-        }
+            for (const group of groups) {
+                const lines = group.filter(
+                    v => !denied.has(v.path)
+                );
 
-        return {
-            n,
-            to: target(n, v)
-        };
+                if (!lines.length) continue;
+
+                const item = { lines };
+
+                for (const v of lines) {
+                    discover(v.host);
+                    videos.set(v.key, item);
+                }
+            }
+
+            if (videos.size && !track) {
+                message = '已读取官方线路，等待播放';
+            }
+
+            refresh();
+        } catch {}
     }
 
-    // ============================================================
-    // CDN 响应检查
-    // ============================================================
+    // ==================== 响应检查 ====================
 
     function good(status, type, range, cr) {
-
-        // 视频分段请求需要正确的206响应
-
         if (
             status !== 206 &&
             (range || status !== 200)
-        ) {
-            return false;
-        }
-
-        // 排除 HTML、JSON、错误页面等响应
+        ) return false;
 
         if (
             type &&
             !/^(video\/|application\/(octet-stream|mp4|dash\+xml-binary)|binary\/octet-stream)/i
                 .test(type)
-        ) {
-            return false;
-        }
+        ) return false;
 
-        const start = range &&
-            /^bytes=(\d+)-/i.exec(range);
+        const m = range && /^bytes=(\d+)-/i.exec(range);
 
-        return !start ||
-            !cr ||
+        return !m || !cr ||
             cr.toLowerCase().startsWith(
-                'bytes ' + start[1] + '-'
+                'bytes ' + m[1] + '-'
             );
     }
 
-    // ============================================================
-    // 单节点测速
-    // 每个节点只发起一次流式下载
-    // 默认6秒，时间到了立即中止
-    // 不拼接视频内容，不永久缓存
-    // ============================================================
+    function parseRange(value) {
+        const m = /^bytes=(\d+)-(\d+)$/i.exec(value || '');
 
-    async function probe(n, v, job) {
+        if (!m) return null;
 
-    const ctl = new AbortController();
-
-    job.ctl = ctl;
-
-    // 累计下载字节数
-    let bytes = 0;
-
-    // 是否正常达到测速时间
-    let timed = false;
-
-    // 当前测速地址
-    const testUrl = target(n, v);
-
-    // 测速时间
-    const duration = cfg.seconds * 1000;
-
-    // 开始时间
-    const startTime = performance.now();
-
-    // 截止时间
-    const endTime = startTime + duration;
-
-    // 上次刷新界面的时间
-    let lastUpdate = 0;
-
-    // 下载轮数
-    let rounds = 0;
-
-    // 到达设定时间，立即中止下载
-    const timer = setTimeout(() => {
-
-        timed = true;
-
-        ctl.abort();
-
-    }, duration);
-
-    try {
-
-        // ====================================================
-        // 持续循环下载，直到达到设定时间
-        // ====================================================
-
-        while (
-            !ctl.signal.aborted &&
-            !job.cancel &&
-            performance.now() < endTime
-        ) {
-
-            let reader = null;
-
-            let roundBytes = 0;
-
-            try {
-
-                const r = await rawFetch(testUrl, {
-
-                    method: 'GET',
-
-                    headers: {
-                        Range: 'bytes=0-'
-                    },
-
-                    signal: ctl.signal,
-
-                    credentials: 'omit',
-
-                    cache: 'no-store',
-
-                    redirect: 'error'
-                });
-
-                // 检查节点是否接受该资源
-                if (
-                    !good(
-                        r.status,
-                        r.headers.get('content-type'),
-                        null,
-                        null
-                    ) ||
-                    !r.body
-                ) {
-
-                    ctl.abort();
-
-                    return 0;
-                }
-
-                reader = r.body.getReader();
-
-                rounds++;
-
-                // ============================================
-                // 流式读取数据
-                // 不保存视频内容
-                // ============================================
-
-                while (
-                    !ctl.signal.aborted &&
-                    !job.cancel
-                ) {
-
-                    const x = await reader.read();
-
-                    const now = performance.now();
-
-                    // 到达截止时间
-                    if (now >= endTime) {
-
-                        timed = true;
-
-                        ctl.abort();
-
-                        break;
-                    }
-
-                    // 当前视频已经下载完成
-                    // 退出本轮，继续下一轮下载
-                    if (x.done) {
-
-                        break;
-                    }
-
-                    if (
-                        ctl.signal.aborted ||
-                        job.cancel
-                    ) {
-                        break;
-                    }
-
-                    if (x.value && x.value.byteLength > 0) {
-
-                        // 累加下载量，不重置之前的结果
-
-                        bytes += x.value.byteLength;
-
-                        roundBytes += x.value.byteLength;
-                    }
-
-                    // 每200毫秒更新一次面板
-                    // 不计算速度，只显示累计下载量
-
-                    if (now - lastUpdate >= 200) {
-
-                        lastUpdate = now;
-
-                        readings.set(n.id, bytes);
-
-                        draw();
-                    }
-                }
-
-            } finally {
-
-                // 当前请求完全释放后
-                // 才允许下一轮下载
-
-                if (reader) {
-
-                    try {
-
-                        await reader.cancel();
-
-                    } catch {
-                        // 已取消或已完成
-                    }
-
-                    try {
-
-                        reader.releaseLock();
-
-                    } catch {
-                        // 已释放
-                    }
-                }
-            }
-
-            // 用户手动停止
-
-            if (job.cancel) {
-
-                return 0;
-            }
-
-            // 测速时间已到
-
-            if (
-                timed ||
-                ctl.signal.aborted ||
-                performance.now() >= endTime
-            ) {
-
-                break;
-            }
-
-            // 防止空响应导致无限快速重复请求
-
-            if (roundBytes === 0) {
-
-                return 0;
-            }
-
-            // ================================================
-            // 视频提前下载完成
-            // 剩余时间继续下载
-            // bytes 不清零
-            // ================================================
-        }
-
-        return bytes;
-
-    } catch (err) {
-
-        // 用户手动停止
-
-        if (job.cancel) {
-
-            return 0;
-        }
-
-        // 正常达到测速时间
-        // 保留所有轮次累计下载量
+        const start = Number(m[1]);
+        const end = Number(m[2]);
 
         if (
-            timed ||
-            performance.now() >= endTime
-        ) {
+            !Number.isSafeInteger(start) ||
+            !Number.isSafeInteger(end) ||
+            end < start
+        ) return null;
 
-            return bytes;
-        }
-
-        // 网络错误、403、CORS等异常
-        // 结束当前节点，不继续重复请求
-
-        return 0;
-
-    } finally {
-
-        clearTimeout(timer);
-
-        ctl.abort();
-
-        job.ctl = null;
-
-        if (!job.cancel) {
-
-            readings.set(
-                n.id,
-                bytes || '不可用'
-            );
-
-            draw();
-        }
-    }
-}
-
-    // ============================================================
-    // 停止测速
-    // ============================================================
-
-    function stop() {
-
-        queued = false;
-
-        if (active) {
-
-            active.cancel = true;
-
-            active.ctl?.abort();
-        }
-
-        attempted = true;
-
-        message = '已停止';
-
-        draw();
+        return {
+            start,
+            end,
+            size: end - start + 1
+        };
     }
 
-    // ============================================================
-    // 自动测速
-    // ============================================================
+    function contentRange(value) {
+        const m = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i
+            .exec(value || '');
 
-    function auto() {
+        if (!m) return null;
 
-        if (!sample || active || attempted) {
-            return;
-        }
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const total = Number(m[3]);
 
-        if (valid()) {
+        if (
+            ![start, end, total].every(Number.isSafeInteger) ||
+            start > end ||
+            end >= total
+        ) return null;
 
-            message = '使用缓存';
-
-            draw();
-
-            return;
-        }
-
-        start();
+        return { start, end, total };
     }
 
-    // ============================================================
-    // 严格串行测速
-    // 不使用 Promise.all
-    // 上一个节点完全结束后才进行下一个
-    // ============================================================
+    // ==================== 路由选择 ====================
 
-    async function start() {
+    function route(s) {
+        if (!videos.size) return null;
 
-        if (active) {
+        syncPage();
 
-            stop();
+        const key = url(s)?.href.split('#')[0];
+        const t = videos.get(key);
 
-            queued = true;
+        if (!t) return null;
 
-            return;
+        const original = t.lines.find(v => v.key === key);
+
+        if (!original || denied.has(original.path)) return null;
+
+        if (track !== t) {
+            track = t;
+            active = null;
+
+            message = cfg.preferred
+                ? '正在匹配官方线路'
+                : '默认模式，右键选择线路';
+
+            refresh();
         }
 
-        const v = videos.get(sample);
+        // 未手动指定首选，不接管播放
+        if (!cfg.preferred) return null;
 
-        const selected = nodes.filter(
-            n => cfg.ids.includes(n.id)
+        const order = [
+            cfg.preferred,
+            ...cfg.ids.filter(id => id !== cfg.preferred)
+        ];
+
+        const lines = [];
+        const hosts = new Set();
+
+        for (const id of order) {
+            for (const v of t.lines) {
+                if (
+                    v.host === id &&
+                    !hosts.has(v.host) &&
+                    !denied.has(v.path) &&
+                    !failed.has(v.key)
+                ) {
+                    hosts.add(v.host);
+                    lines.push(v);
+                }
+            }
+        }
+
+        if (!lines.length) {
+            active = null;
+            message = '使用 B 站默认线路';
+            refresh();
+            return null;
+        }
+
+        return {
+            t,
+            original,
+            lines,
+            gen: generation
+        };
+    }
+
+    function validJob(a) {
+        return a.gen === generation && a.t === track;
+    }
+
+    function success(a, v, parallel = false) {
+        if (!validJob(a)) return;
+
+        passed.add(v.key);
+
+        if (parallel) {
+            message = '多线路并行下载';
+        } else {
+            active = v;
+
+            message = v.host === cfg.preferred
+                ? '首选线路正常'
+                : '正在使用备用线路';
+        }
+
+        refresh();
+    }
+
+    function failure(a, v, reason) {
+        if (!validJob(a)) return;
+
+        failed.set(v.key, reason);
+
+        if (active?.key === v.key) active = null;
+
+        message = nameOf(v.host) + ' 请求失败';
+
+        refresh();
+    }
+
+    function fallback(a) {
+        if (!validJob(a)) return;
+
+        active = null;
+        message = '使用 B 站默认线路';
+
+        refresh();
+    }
+
+    // ==================== 请求参数 ====================
+
+    function options(src, headers, signal) {
+        return {
+            method: 'GET',
+            headers,
+            signal,
+            mode: 'cors',
+            credentials: 'omit',
+            cache: src.cache,
+            redirect: 'error',
+            referrer: src.referrer,
+            referrerPolicy: src.referrerPolicy,
+            integrity: src.integrity
+        };
+    }
+
+    function abortError() {
+        return new DOMException('请求已取消', 'AbortError');
+    }
+
+    // ==================== 单线路 Fetch ====================
+
+    async function single(src, hit, original) {
+        const range = src.headers.get('range');
+
+        // 默认原始地址留到最后，防止重复请求
+        const candidates = hit.lines.filter(
+            v => v.key !== hit.original.key
         );
 
-        if (
-            !v ||
-            denied.has(v.path) ||
-            !selected.length
-        ) {
-
-            message = selected.length
-                ? '等待 DASH 视频'
-                : '请勾选线路';
-
-            draw();
-
-            return;
+        // 原始地址本身就是用户首选时，优先使用
+        if (hit.lines[0]?.key === hit.original.key) {
+            candidates.unshift(hit.original);
         }
 
-        const job = active = {
-            cancel: false
+        let triedOriginal = false;
+        let lastError = null;
+
+        for (const v of candidates) {
+            if (src.signal.aborted) {
+                throw src.signal.reason || abortError();
+            }
+
+            if (hit.gen !== generation) break;
+            if (failed.has(v.key)) continue;
+
+            let reason = '连接失败';
+
+            try {
+                const isOriginal = v.key === hit.original.key;
+
+                if (isOriginal) triedOriginal = true;
+
+                const r = isOriginal
+                    ? await original()
+                    : await rawFetch(
+                        v.key,
+                        options(src, src.headers, src.signal)
+                    );
+
+                if (good(
+                    r.status,
+                    r.headers.get('content-type'),
+                    range,
+                    r.headers.get('content-range')
+                )) {
+                    success(hit, v);
+                    return r;
+                }
+
+                reason = 'HTTP ' + r.status;
+                lastError = new Error(reason);
+
+                r.body?.cancel().catch(() => {});
+
+            } catch (e) {
+                if (src.signal.aborted || e.name === 'AbortError') {
+                    throw e;
+                }
+
+                lastError = e;
+            }
+
+            failure(hit, v, reason);
+        }
+
+        fallback(hit);
+
+        if (triedOriginal) {
+            throw lastError || new Error('所有线路请求失败');
+        }
+
+        return original();
+    }
+
+    // ==================== 多线路并行核心 ====================
+
+    async function parallel(src, hit, range) {
+        const chunkSize = cfg.chunk * 1024;
+
+        const count = Math.ceil(range.size / chunkSize);
+
+        // 仅使用同一轨道、相同资源路径的官方地址
+        const lines = hit.lines.filter(
+            v => v.path === hit.original.path
+        );
+
+        const concurrency = Math.min(
+            cfg.workers,
+            lines.length,
+            count
+        );
+
+        if (concurrency < 2) return null;
+
+        const controller = new AbortController();
+        const signal = controller.signal;
+
+        const broken = new Set();
+        const occupied = new Set();
+
+        // 已完成但尚未交给播放器的分片
+        const ready = new Map();
+
+        // 失败后等待接管的分片编号
+        const retry = [];
+
+        // 每个分片记录已经尝试过的地址
+        const attempts = new Map();
+
+        // 最大预下载窗口
+        const windowSize = concurrency * 2;
+
+        let nextIndex = 1;
+        let outputIndex = 0;
+
+        let running = 0;
+        let total = 0;
+        let etag = '';
+        let mime = '';
+
+        let streamController = null;
+        let closed = false;
+        let terminalError = null;
+        let waiter = null;
+
+        const job = {
+            cancel(reason) {
+                finish(reason || abortError());
+            }
         };
 
-        attempted = true;
+        jobs.add(job);
 
-        readings.clear();
+        function wake() {
+            if (waiter) {
+                const resolve = waiter;
+                waiter = null;
+                resolve();
+            }
+        }
 
-        const rows = [];
+        function onAbort() {
+            finish(src.signal.reason || abortError());
+        }
 
-        try {
+        function finish(error) {
+            if (closed) return;
 
-            for (const [i, n] of selected.entries()) {
+            closed = true;
+            terminalError = error || null;
 
-                if (job.cancel) break;
+            controller.abort();
 
-                message =
-                    `测速 ${i + 1}/${selected.length} · ${n.name}`;
+            src.signal.removeEventListener('abort', onAbort);
 
-                readings.set(n.id, '测试中');
+            jobs.delete(job);
 
-                draw();
+            ready.clear();
+            retry.length = 0;
+            attempts.clear();
 
-                // 必须等待当前节点完成
-                // 才会继续下一个节点
+            if (error && streamController) {
+                try {
+                    streamController.error(error);
+                } catch {}
+            }
 
-                const bytes = await probe(n, v, job);
+            wake();
+            refresh();
+        }
 
-                if (job.cancel) break;
+        if (src.signal.aborted) {
+            finish(src.signal.reason || abortError());
+            throw src.signal.reason || abortError();
+        }
 
-                readings.set(
-                    n.id,
-                    bytes || '不可用'
+        src.signal.addEventListener('abort', onAbort, {
+            once: true
+        });
+
+        function bounds(index) {
+            const start = range.start + index * chunkSize;
+
+            return {
+                start,
+                end: Math.min(
+                    start + chunkSize - 1,
+                    range.end
+                )
+            };
+        }
+
+        // 读取实际需要的视频数据，不发独立探测请求
+        async function download(v, index) {
+            const { start, end } = bounds(index);
+            const length = end - start + 1;
+
+            const headers = new Headers(src.headers);
+
+            headers.set('Range', `bytes=${start}-${end}`);
+
+            const ctl = new AbortController();
+
+            const stop = () => ctl.abort();
+
+            signal.addEventListener('abort', stop, {
+                once: true
+            });
+
+            // 单个分片最长等待时间
+            const timer = setTimeout(stop, 15000);
+
+            working(v, 1);
+
+            let response = null;
+            let reader = null;
+
+            try {
+                if (signal.aborted) throw abortError();
+
+                response = await rawFetch(
+                    v.key,
+                    options(src, headers, ctl.signal)
                 );
 
-                if (bytes) {
+                const cr = contentRange(
+                    response.headers.get('content-range')
+                );
 
-                    rows.push({
-                        id: n.id,
-                        bytes
+                const type =
+                    response.headers.get('content-type') || '';
+
+                const encoding =
+                    response.headers.get('content-encoding');
+
+                if (
+                    response.status !== 206 ||
+                    !response.body ||
+                    !cr ||
+                    cr.start !== start ||
+                    cr.end !== end ||
+                    cr.total <= range.end ||
+                    (total && total !== cr.total) ||
+                    (encoding && encoding !== 'identity') ||
+                    !good(
+                        response.status,
+                        type,
+                        headers.get('range'),
+                        response.headers.get('content-range')
+                    )
+                ) {
+                    throw new Error(
+                        response.status === 206
+                            ? 'Range校验失败'
+                            : 'HTTP ' + response.status
+                    );
+                }
+
+                const responseTag =
+                    response.headers.get('etag') || '';
+
+                // 有强 ETag 时检查资源版本
+                if (
+                    etag &&
+                    responseTag &&
+                    !etag.startsWith('W/') &&
+                    !responseTag.startsWith('W/') &&
+                    etag !== responseTag
+                ) {
+                    throw new Error('资源版本不一致');
+                }
+
+                const contentLength =
+                    response.headers.get('content-length');
+
+                if (
+                    contentLength !== null &&
+                    Number(contentLength) !== length
+                ) {
+                    throw new Error('分片长度异常');
+                }
+
+                // 固定分片缓冲，避免无限读取
+                const bytes = new Uint8Array(length);
+
+                reader = response.body.getReader();
+
+                let offset = 0;
+
+                while (true) {
+                    const result = await reader.read();
+
+                    if (result.done) break;
+
+                    if (offset + result.value.byteLength > length) {
+                        throw new Error('分片超出长度');
+                    }
+
+                    bytes.set(result.value, offset);
+                    offset += result.value.byteLength;
+                }
+
+                if (offset !== length) {
+                    throw new Error('分片下载不完整');
+                }
+
+                return {
+                    bytes,
+                    total: cr.total,
+                    type,
+                    etag: responseTag
+                };
+
+            } finally {
+                clearTimeout(timer);
+
+                signal.removeEventListener('abort', stop);
+
+                if (reader) {
+                    try {
+                        reader.releaseLock();
+                    } catch {}
+                }
+
+                if (response?.body && !response.body.locked) {
+                    response.body.cancel().catch(() => {});
+                }
+
+                ctl.abort();
+                working(v, -1);
+            }
+        }
+
+        // 首分片就是实际播放数据，同时用于确认 Range 能力
+        let first = null;
+        let firstLine = null;
+
+        for (const v of lines) {
+            if (closed) {
+                throw terminalError || abortError();
+            }
+
+            try {
+                first = await download(v, 0);
+
+                if (closed) throw terminalError || abortError();
+
+                firstLine = v;
+                break;
+
+            } catch (e) {
+                if (signal.aborted || closed) {
+                    throw terminalError || abortError();
+                }
+
+                // 仅排除本次并行任务，不判定为整条线路不可用
+                broken.add(v.key);
+            }
+        }
+
+        // 尚未获得任何成功分片，可安全降级
+        if (!first) {
+            finish();
+            return null;
+        }
+
+        total = first.total;
+        mime = first.type || 'video/mp4';
+        etag = first.etag;
+
+        ready.set(0, first.bytes);
+
+        success(hit, firstLine, true);
+
+        // 不长期保留首分片引用
+        first = null;
+
+        function availableFor(index) {
+            const tried = attempts.get(index);
+
+            return lines.filter(v =>
+                !broken.has(v.key) &&
+                !tried?.has(v.key)
+            );
+        }
+
+        function launch(v, index) {
+            running++;
+            occupied.add(v.key);
+
+            if (!attempts.has(index)) {
+                attempts.set(index, new Set());
+            }
+
+            attempts.get(index).add(v.key);
+
+            download(v, index).then(result => {
+                if (closed) return;
+
+                ready.set(index, result.bytes);
+                attempts.delete(index);
+
+                success(hit, v, true);
+
+            }).catch(e => {
+                if (closed || signal.aborted) return;
+
+                broken.add(v.key);
+
+                failure(
+                    hit,
+                    v,
+                    e.name === 'AbortError'
+                        ? '分片超时'
+                        : e.message || '下载失败'
+                );
+
+                // 只重新排队失败的分片
+                retry.push(index);
+
+            }).finally(() => {
+                running--;
+                occupied.delete(v.key);
+
+                if (!closed) {
+                    schedule();
+                    wake();
+                }
+            });
+        }
+
+        // 动态领取任务，限制并发数和预下载窗口
+        function schedule() {
+            if (closed) return;
+
+            while (running < concurrency) {
+                const retrying = retry.length > 0;
+
+                const index = retrying
+                    ? retry[0]
+                    : nextIndex;
+
+                if (index >= count) break;
+
+                if (
+                    !retrying &&
+                    index >= outputIndex + windowSize
+                ) break;
+
+                const candidates = availableFor(index);
+
+                if (!candidates.length) {
+                    finish(new Error(
+                        `分片 ${index + 1} 没有可用线路`
+                    ));
+                    return;
+                }
+
+                const line = candidates.find(
+                    v => !occupied.has(v.key)
+                );
+
+                if (!line) break;
+
+                if (retrying) {
+                    retry.shift();
+                } else {
+                    nextIndex++;
+                }
+
+                launch(line, index);
+            }
+        }
+
+        // 顺序向播放器返回，支持背压和取消
+        const stream = new ReadableStream({
+            start(ctrl) {
+                streamController = ctrl;
+                schedule();
+            },
+
+            async pull(ctrl) {
+                while (!ready.has(outputIndex)) {
+                    if (closed) {
+                        if (terminalError) throw terminalError;
+                        return;
+                    }
+
+                    schedule();
+
+                    if (closed) {
+                        if (terminalError) throw terminalError;
+                        return;
+                    }
+
+                    await new Promise(resolve => {
+                        waiter = resolve;
                     });
                 }
 
-                draw();
+                if (closed) return;
+
+                const bytes = ready.get(outputIndex);
+
+                ready.delete(outputIndex);
+                outputIndex++;
+
+                ctrl.enqueue(bytes);
+
+                if (outputIndex >= count) {
+                    ctrl.close();
+                    finish();
+                    return;
+                }
+
+                schedule();
+            },
+
+            cancel() {
+                finish();
             }
+        }, {
+            highWaterMark: 1
+        });
 
-            if (!job.cancel) {
+        const headers = new Headers();
 
-                // 按实际收到的字节数量从大到小排序
+        headers.set('Content-Type', mime);
+        headers.set('Content-Length', String(range.size));
+        headers.set('Accept-Ranges', 'bytes');
 
-                rows.sort(
-                    (a, b) => b.bytes - a.bytes
-                );
+        headers.set(
+            'Content-Range',
+            `bytes ${range.start}-${range.end}/${total}`
+        );
 
-                cache = {
-                    sig: signature(),
-                    time: Date.now(),
-                    rows
-                };
+        if (etag) headers.set('ETag', etag);
 
-                bad.clear();
-
-                save('result', cache);
-
-                arm();
-
-                message = rows.length
-                    ? '测速完成'
-                    : '无可用线路，使用原线';
-            }
-
-        } catch (err) {
-
-            message = '测速异常，保留原设置';
-
-            console.warn('[B站CDN]', err);
-
-        } finally {
-
-            active = null;
-
-            draw();
-
-            if (queued) {
-
-                queued = false;
-
-                start();
-
-            } else if (!attempted) {
-
-                auto();
-            }
-        }
+        return new Response(stream, {
+            status: 206,
+            statusText: 'Partial Content',
+            headers
+        });
     }
 
-    // ============================================================
-    // Fetch 请求拦截
-    // 只读取 playurl JSON
-    // 不复制视频响应内容
-    // 音频和未知请求直接放行
-    // ============================================================
+    // ==================== Fetch 拦截 ====================
 
     window.fetch = function(input, init) {
-
-        const req =
-            input instanceof Request ? input : null;
-
+        const req = input instanceof Request ? input : null;
         const s = req ? req.url : String(input);
 
         const original = () => rawFetch(input, init);
 
-        // 获取DASH播放信息
-
         if (play(s)) {
-
-            const key = page();
+            const p = page();
 
             return original().then(r => {
-
                 try {
-
                     if (r.ok) {
-
-                        r.clone()
-                            .json()
-                            .then(x => {
-
-                                if (key === page()) {
-                                    inspect(x);
-                                }
-                            })
-                            .catch(() => {});
+                        r.clone().json().then(json => {
+                            if (p === page()) inspect(json);
+                        }).catch(() => {});
                     }
-
-                } catch {
-                    // 不影响原始请求
-                }
+                } catch {}
 
                 return r;
             });
         }
 
-        // 只处理GET请求
-
         if (
-            String(
-                init?.method || req?.method || 'GET'
-            ).toUpperCase() !== 'GET' ||
+            String(init?.method || req?.method || 'GET')
+                .toUpperCase() !== 'GET' ||
             init?.body != null
-        ) {
-            return original();
-        }
+        ) return original();
 
         const hit = route(s);
-
-        // 不是已确认的视频，原样放行
 
         if (!hit) return original();
 
         let src;
 
         try {
-
             src = new Request(input, init);
-
         } catch {
-
             return original();
         }
-
-        // 不修改特殊请求
 
         if (
-            src.mode === 'no-cors' ||
+            src.mode !== 'cors' ||
+            src.credentials === 'include' ||
             src.headers.has('authorization')
-        ) {
-            return original();
+        ) return original();
+
+        const range = parseRange(
+            src.headers.get('range')
+        );
+
+        const canParallel =
+            cfg.parallel &&
+            hit.lines.length >= 2 &&
+            range &&
+            range.size >= cfg.minimum * 1048576 &&
+            range.size > cfg.chunk * 1024 &&
+            !src.integrity &&
+            !src.headers.has('if-range') &&
+            !src.headers.has('if-match') &&
+            !src.headers.has('if-none-match') &&
+            !src.headers.has('if-modified-since') &&
+            !src.headers.has('if-unmodified-since');
+
+        if (!canParallel) {
+            return single(src, hit, original);
         }
 
-        const range = src.headers.get('range');
-
         return (async () => {
+            const response = await parallel(src, hit, range);
 
-            try {
+            if (response) return response;
 
-                const r = await rawFetch(hit.to, {
-
-                    headers: src.headers,
-
-                    signal: src.signal,
-
-                    mode: 'cors',
-
-                    credentials: 'omit',
-
-                    cache: src.cache,
-
-                    redirect: 'error',
-
-                    referrer: src.referrer,
-
-                    referrerPolicy: src.referrerPolicy,
-
-                    integrity: src.integrity
-                });
-
-                if (
-                    good(
-                        r.status,
-                        r.headers.get('content-type'),
-                        range,
-                        r.headers.get('content-range')
-                    )
-                ) {
-                    return r;
-                }
-
-                // 不支持该资源，停止读取
-
-                r.body?.cancel().catch(() => {});
-
-            } catch (e) {
-
-                if (src.signal.aborted) throw e;
-            }
-
-            if (src.signal.aborted) {
-                throw src.signal.reason;
-            }
-
-            // 优选节点失败，恢复原始线路
-
-            mark(hit.n);
-
-            return original();
-
+            return single(src, hit, original);
         })();
     };
 
-    // ============================================================
-    // XMLHttpRequest 请求拦截
-    // ============================================================
+    // ==================== XHR 单线路故障切换 ====================
 
     const X = XMLHttpRequest.prototype;
 
@@ -1195,144 +1185,149 @@
     const hooked = new WeakSet();
 
     function reopen(x, a, dest) {
-
-        const type = x.responseType;
-        const timeout = x.timeout;
-        const cred = x.withCredentials;
-
         open.call(x, 'GET', dest, true);
 
-        x.responseType = type;
-        x.timeout = timeout;
-        x.withCredentials = cred;
+        x.responseType = a.type;
+        x.timeout = a.timeout;
+        x.withCredentials = a.credentials;
 
         for (const [k, v] of a.headers) {
             set.call(x, k, v);
         }
     }
 
-    function events(e) {
-
-        const x = this;
-
-        const a = states.get(x);
-
-        if (!a) return;
-
-        if (a.retry) {
-
-            e.stopImmediatePropagation();
-
-            return;
-        }
-
+    function nextXHR(x, a) {
         if (
-            e.type !== 'readystatechange' ||
-            x.readyState !== 4
-        ) {
-            return;
-        }
+            states.get(x) !== a ||
+            a.aborted ||
+            a.done
+        ) return;
 
-        // 分析播放信息
+        a.pending = false;
 
-        if (a.json) {
+        while (a.index < a.lines.length) {
+            if (a.hit.gen !== generation) break;
+
+            const v = a.lines[a.index++];
+
+            if (failed.has(v.key)) continue;
+
+            a.line = v;
 
             try {
+                reopen(x, a, v.key);
+                send.call(x, null);
+                return;
+            } catch {
+                failure(a.hit, v, '请求失败');
+            }
+        }
 
-                if (
-                    x.status === 200 &&
-                    a.page === page()
-                ) {
+        a.line = null;
+        a.original = true;
 
+        fallback(a.hit);
+
+        try {
+            reopen(x, a, a.s);
+            send.call(x, null);
+        } catch {
+            a.done = true;
+
+            for (const type of [
+                'readystatechange',
+                'error',
+                'loadend'
+            ]) {
+                x.dispatchEvent(
+                    type === 'readystatechange'
+                        ? new Event(type)
+                        : new ProgressEvent(type)
+                );
+            }
+        }
+    }
+
+    function xhrEvent(e) {
+        const x = this;
+        const a = states.get(x);
+
+        if (!a || a.aborted || a.done) return;
+
+        if (a.json) {
+            if (
+                e.type === 'readystatechange' &&
+                x.readyState === 4 &&
+                x.status === 200 &&
+                a.page === page()
+            ) {
+                try {
                     inspect(
                         x.responseType === 'json'
                             ? x.response
                             : JSON.parse(x.responseText)
                     );
-                }
-
-            } catch {
-                // 不影响原始XHR
+                } catch {}
             }
 
             return;
         }
 
-        if (!a.hit || a.aborted) return;
+        if (!a.hit || a.original) return;
+
+        if (a.pending) {
+            e.stopImmediatePropagation();
+            return;
+        }
+
+        if (e.type === 'abort') {
+            a.aborted = true;
+            return;
+        }
+
+        if (
+            e.type !== 'readystatechange' ||
+            x.readyState !== 4 ||
+            !a.line
+        ) return;
 
         let ok = false;
 
         try {
-
             ok = good(
                 x.status,
                 x.getResponseHeader('Content-Type'),
                 a.range,
                 x.getResponseHeader('Content-Range')
             );
-
-        } catch {
-            ok = false;
-        }
+        } catch {}
 
         if (ok) {
-
-            a.hit = null;
-
+            a.done = true;
+            success(a.hit, a.line);
             return;
         }
 
-        // 重定向节点失败，尝试恢复原始地址
-
         e.stopImmediatePropagation();
+        a.pending = true;
 
-        a.retry = true;
-
-        mark(a.hit.n);
-
-        a.hit = null;
+        failure(
+            a.hit,
+            a.line,
+            x.status ? 'HTTP ' + x.status : '连接失败'
+        );
 
         setTimeout(() => {
-
-            if (
-                states.get(x) !== a ||
-                a.aborted
-            ) {
-                return;
+            if (states.get(x) === a && !a.aborted) {
+                nextXHR(x, a);
             }
-
-            a.retry = false;
-
-            try {
-
-                reopen(x, a, a.s);
-
-                send.call(x, null);
-
-            } catch {
-
-                for (
-                    const t of [
-                        'readystatechange',
-                        'error',
-                        'loadend'
-                    ]
-                ) {
-                    x.dispatchEvent(
-                        new ProgressEvent(t)
-                    );
-                }
-            }
-
         }, 0);
     }
 
     X.open = function(method, s, async = true, ...rest) {
-
         states.delete(this);
 
         const str = String(s);
-
         const json = play(str);
 
         if (
@@ -1340,38 +1335,31 @@
             (
                 String(method).toUpperCase() === 'GET' &&
                 async &&
-                rest.length === 0 &&
+                !rest.length &&
                 media(str)
             )
         ) {
-
             if (!hooked.has(this)) {
-
                 hooked.add(this);
 
-                for (
-                    const t of [
-                        'readystatechange',
-                        'error',
-                        'timeout',
-                        'load',
-                        'loadend',
-                        'abort'
-                    ]
-                ) {
-                    this.addEventListener(t, events, true);
+                for (const e of [
+                    'readystatechange',
+                    'error',
+                    'timeout',
+                    'abort',
+                    'load',
+                    'loadend'
+                ]) {
+                    this.addEventListener(e, xhrEvent, true);
                 }
             }
 
             states.set(this, {
-
                 s: url(str).href,
-
                 json,
-
                 page: page(),
-
-                headers: []
+                headers: [],
+                index: 0
             });
         }
 
@@ -1379,42 +1367,29 @@
     };
 
     X.setRequestHeader = function(k, v) {
-
-        const out = set.apply(this, arguments);
-
+        const result = set.apply(this, arguments);
         const a = states.get(this);
 
         if (a) {
-
-            a.headers.push([
-                String(k),
-                String(v)
-            ]);
+            a.headers.push([String(k), String(v)]);
 
             if (/^range$/i.test(k)) {
                 a.range = String(v);
             }
         }
 
-        return out;
+        return result;
     };
 
     X.abort = function() {
-
         const a = states.get(this);
 
-        if (a) {
-
-            a.aborted = true;
-
-            a.retry = false;
-        }
+        if (a) a.aborted = true;
 
         return abort.apply(this, arguments);
     };
 
     X.send = function(body) {
-
         const a = states.get(this);
 
         if (
@@ -1424,79 +1399,122 @@
             body == null &&
             this.readyState === 1 &&
             !this.withCredentials &&
-            !a.headers.some(
-                ([k]) => /^authorization$/i.test(k)
-            )
+            !a.headers.some(([k]) => /^authorization$/i.test(k))
         ) {
-
             a.sent = true;
 
             const hit = route(a.s);
 
             if (hit) {
+                a.hit = hit;
 
-                try {
+                // 默认线路本身是首选时，保持播放器原始请求
+                // 其余情况下，备用失败后才回退原地址
+                a.lines = hit.lines.filter(
+                    v => v.key !== hit.original.key
+                );
 
-                    reopen(this, a, hit.to);
-
-                    a.hit = hit;
-
-                    return send.call(this, null);
-
-                } catch {
-
-                    a.hit = null;
-
-                    mark(hit.n);
-
-                    reopen(this, a, a.s);
+                if (hit.lines[0]?.key === hit.original.key) {
+                    a.lines.unshift(hit.original);
                 }
+
+                a.type = this.responseType;
+                a.timeout = this.timeout;
+                a.credentials = this.withCredentials;
+
+                nextXHR(this, a);
+                return;
             }
         }
 
         return send.apply(this, arguments);
     };
 
-    // ============================================================
-    // SPA 页面切换监听
-    // ============================================================
+    // ==================== 初始播放信息 ====================
 
-    for (const k of ['pushState', 'replaceState']) {
+    try {
+        const key = '__playinfo__';
 
-        const f = history[k];
+        const d = Object.getOwnPropertyDescriptor(
+            window,
+            key
+        );
 
-        history[k] = function(...args) {
+        let value = window[key];
 
-            const out = f.apply(this, args);
+        if (!d || (d.configurable && d.writable)) {
+            Object.defineProperty(window, key, {
+                configurable: true,
+                enumerable: d?.enumerable ?? true,
 
+                get() {
+                    return value;
+                },
+
+                set(v) {
+                    value = v;
+                    inspect(v);
+                }
+            });
+        }
+
+        inspect(value);
+    } catch {}
+
+    // ==================== SPA 页面监听 ====================
+
+    for (const key of ['pushState', 'replaceState']) {
+        const original = history[key];
+
+        history[key] = function(...args) {
+            const result = original.apply(this, args);
             syncPage();
-
-            return out;
+            return result;
         };
     }
 
     window.addEventListener('popstate', syncPage);
+    window.addEventListener('pagehide', cancelJobs);
 
-    window.addEventListener('pagehide', stop);
+    // ==================== 设置操作 ====================
 
-    arm();
+    function useLine(id) {
+        generation++;
 
-    watchInfo();
+        cfg.preferred = id;
 
-    // ============================================================
-    // 浮动设置界面
-    // 使用Shadow DOM，避免影响B站原有样式
-    // ============================================================
+        if (!cfg.ids.includes(id)) {
+            cfg.ids.push(id);
+        }
+
+        failed.clear();
+        active = null;
+
+        message = '已保存首选，下一次请求生效';
+
+        save();
+        refresh();
+    }
+
+    function useDefault() {
+        generation++;
+
+        cfg.preferred = '';
+
+        active = null;
+
+        failed.clear();
+
+        message = '默认模式，右键选择线路';
+
+        save();
+        refresh();
+    }
+
+    // ==================== 浮动设置界面 ====================
 
     function mount() {
-
         if (!document.body) return;
-
-        try {
-            inspect(window.__playinfo__);
-        } catch {
-            // 等待后续播放信息
-        }
 
         const host = document.createElement('div');
 
@@ -1507,517 +1525,654 @@
         document.body.append(host);
 
         root.innerHTML = `
-
         <style>
+        :host{
+            all:initial;
+            position:fixed;
+            right:14px;
+            bottom:72px;
+            z-index:2147483646;
+            color:#eff6ff;
+            font:13px/1.6 system-ui,sans-serif
+        }
 
-            :host {
-                all: initial;
-                position: fixed;
-                right: 14px;
-                bottom: 72px;
-                z-index: 2147483646;
-                color: #eff6ff;
-                font: 13px/1.6 system-ui, sans-serif;
-            }
+        *{box-sizing:border-box}
 
-            * {
-                box-sizing: border-box;
-            }
+        [hidden]{display:none!important}
 
-            section {
-                width: 300px;
-                padding: 15px;
-                background: #142036f7;
-                border: 1px solid #43516b;
-                border-radius: 14px;
-                box-shadow: 0 6px 28px #0004;
-                max-height: 75vh;
-                overflow: auto;
-                margin-bottom: 8px;
-                backdrop-filter: blur(12px);
-            }
+        section{
+            width:315px;
+            max-height:80vh;
+            overflow:auto;
+            padding:15px;
+            background:#142036fa;
+            border:1px solid #43516b;
+            border-radius:14px;
+            box-shadow:0 8px 30px #0005;
+            margin-bottom:8px;
+            scrollbar-width:thin;
+            scrollbar-color:#465b76 transparent
+        }
 
-            b {
-                font-size: 16px;
-                color: #ffffff;
-            }
+        b{font-size:16px;color:white}
 
-            button,
-            input {
-                font: inherit;
-                cursor: pointer;
-                accent-color: #22b8e6;
-            }
+        button,input,select{
+            font:inherit;
+            cursor:pointer;
+            accent-color:#22b8e6
+        }
 
-            button {
-                background: #166886;
-                border: none;
-                border-radius: 8px;
-                color: white;
-                padding: 6px 10px;
-                margin: 3px;
-                transition: background .15s;
-            }
+        button{
+            background:#166886;
+            color:white;
+            border:none;
+            border-radius:7px;
+            padding:6px 10px
+        }
 
-            button:hover {
-                background: #2085aa;
-            }
+        button:hover{background:#2085aa}
 
-            button:disabled {
-                opacity: .45;
-                cursor: default;
-            }
+        #toggle{
+            float:right;
+            background:#113451;
+            padding:8px 15px;
+            border-radius:20px;
+            box-shadow:0 3px 14px #0004;
+            max-width:245px;
+            overflow:hidden;
+            white-space:nowrap;
+            text-overflow:ellipsis
+        }
 
-            #toggle {
-                float: right;
-                background: #113451;
-                box-shadow: 0 3px 14px #0003;
-                padding: 8px 14px;
-                border-radius: 18px;
-            }
+        #toggle:hover{background:#007da8}
 
-            #toggle:hover {
-                background: #007da8;
-            }
+        #status{color:#84e3c9;margin-top:7px}
 
-            #run {
-                background: #008c69;
-            }
+        #current{color:#ffcf76}
 
-            #stop {
-                background: #ae4557;
-            }
+        #preferred{color:#f6d478}
 
-            input[type=number] {
-                width: 52px;
-                border: 1px solid #526078;
-                border-radius: 5px;
-                margin: 3px;
-                padding: 3px;
-                background: #24344d;
-                color: white;
-                text-align: center;
-            }
+        #audio{color:#8cdeb0;font-size:12px}
 
-            input[type=checkbox] {
-                width: 15px;
-                height: 15px;
-            }
+        #current,#preferred{overflow-wrap:anywhere}
 
-            #rows {
-                margin: 10px 0;
-                padding: 5px 0;
-                border-top: 1px solid #35445d;
-                border-bottom: 1px solid #35445d;
-            }
+        #rows{
+            margin:10px 0;
+            padding:5px 0;
+            border-block:1px solid #35445d
+        }
 
-            #rows label {
-                display: flex;
-                align-items: center;
-                gap: 5px;
-                padding: 3px;
-                cursor: pointer;
-                border-radius: 5px;
-            }
+        #rows label{
+            display:flex;
+            align-items:center;
+            gap:5px;
+            padding:4px;
+            border-radius:6px;
+            cursor:pointer;
+            user-select:none
+        }
 
-            #rows label:hover {
-                background: #263851;
-            }
+        #rows label:hover{background:#2a405c}
 
-            span {
-                margin-left: auto;
-                color: #a4dbec;
-                font-variant-numeric: tabular-nums;
-            }
+        input[type=checkbox]{
+            width:15px;
+            height:15px;
+            flex-shrink:0
+        }
 
-            #status {
-                color: #84e3c9;
-                margin-top: 6px;
-            }
+        #rows em{
+            font-style:normal;
+            max-width:160px;
+            white-space:nowrap;
+            overflow:hidden;
+            text-overflow:ellipsis
+        }
 
-            #current {
-                color: #ffcf76;
-                margin-top: 4px;
-            }
+        #rows span{
+            margin-left:auto;
+            white-space:nowrap;
+            font-size:12px;
+            max-width:100px;
+            overflow:hidden;
+            text-overflow:ellipsis
+        }
 
-            small {
-                display: block;
-                color: #b9c4da;
-                margin-top: 6px;
-                font-size: 11px;
-            }
+        .buttons{
+            display:flex;
+            gap:6px;
+            margin:8px 0
+        }
 
-            .settings {
-                margin: 7px 0;
-            }
+        #default{
+            width:100%;
+            margin-top:8px;
+            background:#465b76
+        }
 
-            .buttons {
-                display: flex;
-                flex-wrap: wrap;
-                margin-top: 8px;
-            }
+        #default:hover{background:#627e9d}
 
-            .audio {
-                color: #8cdeb0;
-                font-size: 12px;
-                margin-top: 4px;
-            }
+        small{
+            display:block;
+            color:#a8b9d2;
+            font-size:11px;
+            margin-top:6px
+        }
 
+        .settings{
+            margin-top:10px;
+            padding:10px;
+            background:#20334e;
+            border-radius:9px
+        }
+
+        .settings label{
+            display:flex;
+            align-items:center;
+            gap:6px;
+            cursor:pointer
+        }
+
+        .setting{
+            display:flex;
+            align-items:center;
+            justify-content:space-between;
+            margin-top:7px
+        }
+
+        select{
+            background:#142036;
+            color:#edf6ff;
+            border:1px solid #526078;
+            border-radius:6px;
+            padding:3px 6px;
+            width:105px
+        }
+
+        select:disabled{opacity:.45}
+
+        #mode{
+            font-size:11px;
+            color:#73e5ff;
+            margin-left:7px
+        }
+
+        #menu{
+            position:fixed;
+            z-index:2147483647;
+            background:#21334d;
+            border:1px solid #536b88;
+            border-radius:10px;
+            padding:5px;
+            width:150px;
+            box-shadow:0 5px 18px #0006
+        }
+
+        #menu button{
+            display:block;
+            background:transparent;
+            width:100%;
+            text-align:left;
+            padding:7px 9px
+        }
+
+        #menu button:hover{background:#355375}
+
+        #use{color:#74efba}
+        #cancel{color:#ffbd83}
+        #only{color:#a4dbff}
         </style>
 
         <section hidden>
 
-            <b>⚡ B站视频 CDN 优选</b>
+            <b>⚡ B站视频 CDN</b>
+            <span id="mode"></span>
 
             <div id="status"></div>
-
             <div id="current"></div>
+            <div id="preferred"></div>
 
-            <div class="audio">
+            <div id="audio">
                 音频：保持 B 站原始线路
             </div>
 
+            <small id="count"></small>
+
             <div id="rows"></div>
+
+            <div class="buttons">
+                <button id="all">全选</button>
+                <button id="none">全不选</button>
+                <button id="reset">重置故障</button>
+            </div>
 
             <div class="settings">
 
                 <label>
-                    每节点测速
-                    <input
-                        id="seconds"
-                        type="number"
-                        min="1"
-                        max="60"
-                    >
-                    秒
+                    <input type="checkbox" id="parallel">
+                    启用多线路并行下载
                 </label>
 
-                <br>
+                <div class="setting">
+                    最大并行线路
 
-                <label>
-                    结果缓存
-                    <input
-                        id="minutes"
-                        type="number"
-                        min="1"
-                        max="1440"
-                    >
-                    分钟
-                </label>
+                    <select id="workers">
+                        <option value="2">2 条</option>
+                        <option value="3">3 条</option>
+                        <option value="4">4 条</option>
+                    </select>
+                </div>
 
-                <br>
+                <div class="setting">
+                    分片大小
 
-                <label>
-                    <input
-                        id="change"
-                        type="checkbox"
-                    >
-                    换视频时重新测速
-                </label>
+                    <select id="chunk">
+                        <option value="256">256 KiB</option>
+                        <option value="512">512 KiB</option>
+                        <option value="1024">1 MiB</option>
+                        <option value="2048">2 MiB</option>
+                    </select>
+                </div>
+
+                <div class="setting">
+                    最小拆分请求
+
+                    <select id="minimum">
+                        <option value="1">1 MiB</option>
+                        <option value="2">2 MiB</option>
+                        <option value="4">4 MiB</option>
+                        <option value="8">8 MiB</option>
+                    </select>
+                </div>
+
+                <small>
+                    自动动态分配分片，失败分片由其他线路接管。
+                </small>
 
             </div>
 
-            <div class="buttons">
-
-                <button id="run">重新测速</button>
-
-                <button id="stop">停止</button>
-
-                <button id="all">全选</button>
-
-                <button id="none">全不选</button>
-
-            </div>
+            <button id="default">
+                恢复 B 站默认线路
+            </button>
 
             <small>
-                严格串行测速，按实际下载数据量排名。
-                测速会额外消耗流量。
+                右键线路设置全局首选。
+                勾选仅加入候选列表。
             </small>
 
-            <small id="estimate"></small>
+            <small>
+                无主动测速和独立探测。
+                仅 Fetch 支持并行，XHR 自动单线切换。
+            </small>
 
         </section>
 
-        <button id="toggle"></button>
+        <button id="toggle">⚡ CDN</button>
 
+        <div id="menu" hidden>
+            <button id="use">★ 使用此线路</button>
+            <button id="only">仅使用此线路</button>
+            <button id="cancel">取消全局首选</button>
+        </div>
         `;
 
         const el = s => root.querySelector(s);
 
         const box = el('section');
+        const menu = el('#menu');
 
         const rows = new Map();
 
-        // ========================================================
-        // 保存设置
-        // ========================================================
+        let menuNode = null;
 
-        function update(reset) {
-
-            if (active) stop();
-
-            save('settings', cfg);
-
-            if (reset) {
-
-                cache = null;
-
-                save('result', null);
-
-                readings.clear();
-
-                bad.clear();
-
-                message = '设置已更改，请重新测速';
-
-                attempted = true;
-            }
-
-            arm();
-
-            draw();
+        function hideMenu() {
+            menu.hidden = true;
         }
 
-        // ========================================================
-        // 创建节点勾选列表
-        // ========================================================
+        function showMenu(e, n) {
+            e.preventDefault();
+            e.stopPropagation();
 
-        for (const n of nodes) {
+            menuNode = n;
 
-            const label =
-                document.createElement('label');
+            el('#cancel').hidden = cfg.preferred !== n.id;
 
-            const check =
-                document.createElement('input');
+            menu.hidden = false;
 
-            const result =
-                document.createElement('span');
+            menu.style.left = Math.max(
+                5,
+                Math.min(e.clientX, innerWidth - 160)
+            ) + 'px';
+
+            menu.style.top = Math.max(
+                5,
+                Math.min(e.clientY, innerHeight - 130)
+            ) + 'px';
+        }
+
+        el('#use').onclick = () => {
+            if (menuNode) useLine(menuNode.id);
+            hideMenu();
+        };
+
+        el('#only').onclick = () => {
+            if (menuNode) {
+                cfg.ids = [menuNode.id];
+                useLine(menuNode.id);
+            }
+
+            hideMenu();
+        };
+
+        el('#cancel').onclick = () => {
+            useDefault();
+            hideMenu();
+        };
+
+        root.addEventListener('click', e => {
+            if (!menu.contains(e.target)) hideMenu();
+        });
+
+        document.addEventListener('pointerdown', e => {
+            if (!e.composedPath().includes(host)) {
+                hideMenu();
+            }
+        }, true);
+
+        box.addEventListener('scroll', hideMenu, {
+            passive: true
+        });
+
+        window.addEventListener('keydown', e => {
+            if (e.key === 'Escape') hideMenu();
+        });
+
+        el('#toggle').onclick = () => {
+            box.hidden = !box.hidden;
+            hideMenu();
+            draw();
+        };
+
+        el('#all').onclick = () => {
+            generation++;
+
+            cfg.ids = [...new Set([
+                ...cfg.ids,
+                ...nodes.map(n => n.id)
+            ])];
+
+            save();
+            refresh();
+        };
+
+        el('#none').onclick = () => {
+            cfg.ids = [];
+            useDefault();
+        };
+
+        el('#reset').onclick = () => {
+            generation++;
+
+            failed.clear();
+            passed.clear();
+
+            message = '故障记录已清除';
+
+            refresh();
+        };
+
+        el('#default').onclick = useDefault;
+
+        // ==================== 并行设置 ====================
+
+        el('#parallel').checked = cfg.parallel;
+
+        el('#parallel').onchange = e => {
+            cfg.parallel = e.target.checked;
+
+            message = cfg.parallel
+                ? '并行模式已开启，下一次请求生效'
+                : '单线路模式已开启';
+
+            save();
+            refresh();
+        };
+
+        for (const k of ['workers', 'chunk', 'minimum']) {
+            const field = el('#' + k);
+
+            field.value = String(cfg[k]);
+
+            field.onchange = () => {
+                cfg[k] = Number(field.value);
+
+                save();
+
+                message = '并行设置已保存';
+
+                refresh();
+            };
+        }
+
+        // ==================== 节点行复用 ====================
+
+        function createRow(n) {
+            const label = document.createElement('label');
+            const check = document.createElement('input');
+            const name = document.createElement('em');
+            const state = document.createElement('span');
 
             check.type = 'checkbox';
 
-            label.title = n.host;
+            label.title = n.id + '\n右键设置全局首选';
 
-            label.append(
-                check,
-                n.name,
-                result
-            );
-
-            el('#rows').append(label);
-
-            rows.set(n.id, {
-                label,
-                check,
-                result
-            });
+            label.oncontextmenu = e => showMenu(e, n);
 
             check.onchange = () => {
+                generation++;
 
-                cfg.ids = nodes
-                    .filter(x =>
-                        rows.get(x.id).check.checked
-                    )
-                    .map(x => x.id);
+                if (check.checked) {
+                    if (!cfg.ids.includes(n.id)) {
+                        cfg.ids.push(n.id);
+                    }
 
-                update(true);
+                    for (const v of track?.lines || []) {
+                        if (v.host === n.id) {
+                            failed.delete(v.key);
+                        }
+                    }
+                } else {
+                    cfg.ids = cfg.ids.filter(id => id !== n.id);
+
+                    if (cfg.preferred === n.id) {
+                        useDefault();
+                        return;
+                    }
+
+                    if (active?.host === n.id) {
+                        active = null;
+                    }
+                }
+
+                save();
+                refresh();
             };
+
+            label.append(check, name, state);
+
+            return { label, check, name, state };
         }
 
-        // ========================================================
-        // 测速时间及缓存设置
-        // ========================================================
+        let previousOrder = '';
 
-        for (const k of ['seconds', 'minutes']) {
-
-            const field = el('#' + k);
-
-            field.value = cfg[k];
-
-            field.onchange = () => {
-
-                cfg[k] = bounded(
-                    field.value,
-                    cfg[k],
-                    +field.max
-                );
-
-                field.value = cfg[k];
-
-                update(k === 'seconds');
-            };
-        }
-
-        el('#change').checked = cfg.change;
-
-        el('#change').onchange = e => {
-
-            cfg.change = e.target.checked;
-
-            save('settings', cfg);
-
-            draw();
-        };
-
-        // 全选
-
-        el('#all').onclick = () => {
-
-            cfg.ids = nodes.map(n => n.id);
-
-            update(true);
-        };
-
-        // 全不选
-
-        el('#none').onclick = () => {
-
-            cfg.ids = [];
-
-            update(true);
-        };
-
-        // 展开/收起设置面板
-
-        el('#toggle').onclick = () => {
-
-            box.hidden = !box.hidden;
-
-            draw();
-        };
-
-        el('#run').onclick = start;
-
-        el('#stop').onclick = stop;
-
-        // ========================================================
-        // 更新界面
-        // 仅在状态变化时更新，不进行DOM轮询
-        // ========================================================
+        // ==================== 状态刷新 ====================
 
         draw = () => {
-
-            const n = best();
-
-            const rank = valid() ? cache.rows : [];
+            const multi = jobs.size > 0;
 
             el('#toggle').textContent =
                 '⚡ CDN · ' +
                 (
-                    active
-                        ? '测速中'
-                        : n?.name || '原线'
+                    multi
+                        ? '并行 ' + busy.size + ' 线'
+                        : active
+                            ? nameOf(active.host)
+                            : cfg.preferred
+                                ? '已设置'
+                                : '默认'
                 );
+
+            if (box.hidden) return;
+
+            el('#mode').textContent =
+                cfg.parallel ? '并行模式' : '单线模式';
 
             el('#status').textContent =
-                (
-                    cache && !valid() && !active
-                        ? '缓存已过期'
-                        : message
-                ) +
-                (
-                    volatile
-                        ? ' · 仅本页保存'
-                        : ''
-                );
+                message + (temporary ? ' · 仅本页保存' : '');
 
             el('#current').textContent =
-                '视频优选：' +
-                (n?.name || 'B站原始线路');
+                '视频线路：' +
+                (
+                    multi
+                        ? '并行下载 · ' + busy.size + ' 条活跃'
+                        : active
+                            ? nameOf(active.host)
+                            : '默认 / 等待请求'
+                );
 
-            el('#estimate').textContent =
-                `已选择 ${cfg.ids.length} 个节点，` +
-                `预计测速 ${cfg.ids.length * cfg.seconds} 秒`;
+            el('#preferred').textContent =
+                '全局首选：' +
+                (
+                    cfg.preferred
+                        ? nameOf(cfg.preferred)
+                        : '未设置'
+                );
 
-            el('#stop').disabled = !active;
+            for (const k of ['workers', 'chunk', 'minimum']) {
+                el('#' + k).disabled = !cfg.parallel;
+            }
 
-            el('#run').disabled = !!active;
+            const offered = new Set(
+                track?.lines.map(v => v.host) || []
+            );
 
-            // 按测速结果排序
+            el('#count').textContent =
+                '已勾选 ' +
+                nodes.filter(n => cfg.ids.includes(n.id)).length +
+                ' 条 · 官方提供 ' + offered.size + ' 条';
 
-            const sorted = nodes.slice().sort((a, b) => {
+            const display = nodes.slice().sort((a, b) => {
+                const rank = n =>
+                    n.id === cfg.preferred ? 0 :
+                    offered.has(n.id) ? 1 :
+                    cfg.ids.includes(n.id) ? 2 : 3;
 
-                const ai =
-                    rank.findIndex(x => x.id === a.id) + 1 || 99;
-
-                const bi =
-                    rank.findIndex(x => x.id === b.id) + 1 || 99;
-
-                return ai - bi;
+                return rank(a) - rank(b);
             });
 
-            for (const x of sorted) {
+            const order = display.map(n => n.id).join('|');
 
-                const {
-                    check,
-                    label,
-                    result
-                } = rows.get(x.id);
-
-                check.checked = cfg.ids.includes(x.id);
-
-                const v = active
-                    ? readings.get(x.id)
-                    : bad.has(x.id)
-                        ? '已跳过'
-                        : rank.find(r => r.id === x.id)?.bytes ??
-                            (
-                                valid() && check.checked
-                                    ? '不可用'
-                                    : null
-                            );
-
-                if (typeof v === 'number') {
-
-                    const mib = v / 1048576;
-
-                    result.textContent =
-                        (n === x ? '✓ ' : '') +
-                        mib.toFixed(2) +
-                        ' MiB';
-
-                    result.style.color =
-                        n === x
-                            ? '#67f5a5'
-                            : '#a4dbec';
-
-                } else {
-
-                    result.textContent = v || '—';
-
-                    result.style.color =
-                        v === '不可用' || v === '已跳过'
-                            ? '#ff8292'
-                            : v === '测试中'
-                                ? '#ffcf76'
-                                : '#a4dbec';
+            for (const n of display) {
+                if (!rows.has(n.id)) {
+                    rows.set(n.id, createRow(n));
                 }
 
-                label.style.background =
-                    n === x
-                        ? 'rgba(40,180,120,.18)'
-                        : '';
+                const row = rows.get(n.id);
 
-                el('#rows').append(label);
+                const selected = cfg.ids.includes(n.id);
+                const preferred = cfg.preferred === n.id;
+                const downloading = busy.has(n.id);
+                const using = !multi && active?.host === n.id;
+
+                row.check.checked = selected;
+
+                row.name.textContent =
+                    (preferred ? '★ ' : '') + n.name;
+
+                row.name.style.color = preferred
+                    ? '#ffcf76' : '';
+
+                const lines = track?.lines.filter(
+                    v => v.host === n.id
+                ) || [];
+
+                let text = '等待';
+                let color = '#8290a8';
+                let background = preferred ? '#c8952420' : '';
+
+                if (downloading) {
+                    text = '↓ 下载中';
+                    color = '#67f5a5';
+                    background = '#28b47830';
+
+                } else if (using) {
+                    text = '✓ 使用中';
+                    color = '#67f5a5';
+                    background = '#28b47830';
+
+                } else if (!track) {
+                    text = '等待';
+
+                } else if (!lines.length) {
+                    text = '未提供';
+
+                } else if (!selected) {
+                    text = '未勾选';
+
+                } else if (lines.every(v => failed.has(v.key))) {
+                    text = failed.get(lines[0].key);
+                    color = '#ff8292';
+
+                } else if (lines.some(v => passed.has(v.key))) {
+                    text = '已成功';
+                    color = '#67f5a5';
+
+                } else if (preferred) {
+                    text = '首选';
+                    color = '#ffcf76';
+
+                } else {
+                    text = '待请求';
+                    color = '#a4dbec';
+                }
+
+                row.state.textContent = text;
+                row.state.title = text;
+                row.state.style.color = color;
+                row.label.style.background = background;
+            }
+
+            // 排序或节点发生变化才重新排列 DOM
+            if (order !== previousOrder) {
+                previousOrder = order;
+
+                const fragment = document.createDocumentFragment();
+
+                for (const n of display) {
+                    fragment.append(rows.get(n.id).label);
+                }
+
+                el('#rows').replaceChildren(fragment);
+
+                const existing = new Set(nodes.map(n => n.id));
+
+                for (const id of rows.keys()) {
+                    if (!existing.has(id)) rows.delete(id);
+                }
             }
         };
 
         draw();
     }
 
-    // ============================================================
-    // 初始化
-    // ============================================================
+    // ==================== 初始化 ====================
 
     if (document.readyState === 'loading') {
-
         document.addEventListener(
             'DOMContentLoaded',
             mount,
             { once: true }
         );
-
     } else {
-
         mount();
     }
 
