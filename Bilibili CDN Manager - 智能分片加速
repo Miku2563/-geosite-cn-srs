@@ -1,0 +1,3963 @@
+// ==UserScript==
+// @name         Bilibili CDN Manager - 智能分片加速
+// @namespace    bilibili.cdn.manager
+// @version      1.1.0
+// @description  自定义CDN、节点测速、小首分片、自适应并发、内存预算、自动故障切换、稳定性保护
+// @author       ScriptCat
+// @match        https://www.bilibili.com/*
+// @match        https://player.bilibili.com/*
+// @run-at       document-start
+// @grant        none
+// @inject-into  page
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    if (window.__BILI_CDN_MANAGER__) return;
+    window.__BILI_CDN_MANAGER__ = true;
+
+    // ============================================================
+    // 1. CDN 节点
+    // ============================================================
+
+    const nodes = [
+        ['upos-sz-mirrorali', '阿里云'],
+        ['upos-sz-mirroralib', '阿里云B'],
+        ['upos-sz-mirrorcos', '腾讯云'],
+        ['upos-sz-mirrorcosb', '腾讯云B'],
+        ['cn-bj-fx-01-05', '北京fix'],
+        ['cn-hbyc-ct-01-02', '湖北宜昌CT'],
+        ['upos-sz-mirrorhwb', '华为云B'],
+        ['cn-hbyc-ct-01-05', '湖北宜昌CT5'],
+        ['upos-sz-mirror08c', '08C'],
+        ['upos-sz-mirror08h', '08H'],
+        ['upos-sz-estgoss', '阿里云ESTG'],
+        ['upos-sz-estgcos', '腾讯云ESTG'],
+        ['cn-hbwh-fx-bcache-07', '湖北'],
+        ['cn-sccd-fx-01-06', '成都B'],
+        ['cn-sccd-fx-01-03', '成都'],
+        ['cn-sccd-ct-02-13', '成都CT'],
+        ['upos-sz-mirrorzos', 'ZOSCT']
+    ];
+
+    const KEY = 'BILI_CDN_MANAGER_V1';
+
+    const KB = 1024;
+    const MB = 1024 * KB;
+
+    // ============================================================
+    // 2. 稳定性保护参数
+    // ============================================================
+
+    const PROTECTION = Object.freeze({
+
+        // 页面初始化保护时间
+        STARTUP_MS: 5000,
+
+        // 最大并行媒体流数量
+        MAX_STREAMS: 4,
+
+        // 每个媒体流最大预下载窗口
+        MAX_WINDOW: 4,
+
+        // 单个请求允许拆分的最大范围
+        MAX_RANGE: 512 * MB,
+
+        // 最大分片数量
+        MAX_PARTS: 8192,
+
+        // 最短停滞回收时间
+        MIN_STALL_MS: 30000,
+
+        // 最长停滞回收时间
+        MAX_STALL_MS: 120000,
+
+        // 调度器最多允许的全局分片数量
+        MAX_BUFFERED_PARTS: 20
+    });
+
+    const defaults = {
+        mode: 'original',
+        main: nodes[0][0],
+
+        selected: [
+            'upos-sz-mirrorali',
+            'upos-sz-mirrorcos',
+            'upos-sz-mirrorhwb'
+        ],
+
+        testSeconds: 3,
+        timeout: 5000,
+
+        firstSize: 256,
+        chunkSize: 1024,
+
+        minParallel: 2,
+        maxParallel: 3,
+
+        memory: 64,
+
+        smallFirst: true,
+        adaptive: true,
+        failover: true,
+        fallback: true,
+
+        custom: []
+    };
+
+    const nativeFetch = window.fetch.bind(window);
+    const xhrOpen = XMLHttpRequest.prototype.open;
+
+    const supportsSignalAny =
+        typeof AbortSignal !== 'undefined'
+        && typeof AbortSignal.any === 'function';
+
+    const supportsStreams =
+        typeof ReadableStream === 'function'
+        && typeof Response === 'function'
+        && typeof AbortController === 'function';
+
+    const clamp = (n, min, max) => {
+        const value = Number(n);
+
+        if (!Number.isFinite(value)) return min;
+
+        return Math.max(min, Math.min(max, value));
+    };
+
+    function safeInteger(value, min, max, fallback) {
+        const n = Number(value);
+
+        if (!Number.isFinite(n)) return fallback;
+
+        return Math.floor(clamp(n, min, max));
+    }
+
+    function abortError(message = 'Aborted') {
+        return new DOMException(message, 'AbortError');
+    }
+
+    function timeoutError(message = 'Timeout') {
+        return new DOMException(message, 'TimeoutError');
+    }
+
+    function formatBytes(n) {
+        if (!Number.isFinite(n)) return '0 B';
+
+        if (n >= MB) {
+            return (n / MB).toFixed(2) + ' MB';
+        }
+
+        if (n >= KB) {
+            return (n / KB).toFixed(1) + ' KB';
+        }
+
+        return Math.round(n) + ' B';
+    }
+
+    // ============================================================
+    // 3. URL 识别、域名及端口处理
+    // ============================================================
+
+    function allowedHost(host) {
+        return /(^|\.)bilivideo\.(com|cn)$/i.test(host)
+            || /(^|\.)mountaintoys\.cn$/i.test(host);
+    }
+
+    function mediaURL(input) {
+        try {
+            const url = new URL(input, location.href);
+
+            if (url.protocol !== 'https:') return null;
+            if (!allowedHost(url.hostname)) return null;
+            if (!/\.m4s$/i.test(url.pathname)) return null;
+
+            return url;
+        } catch {
+            return null;
+        }
+    }
+
+    function parseTarget(id) {
+        let host = String(id).trim();
+
+        if (!host) {
+            throw new Error('CDN 域名不能为空');
+        }
+
+        if (!host.includes('.')) {
+            const [name, port] = host.split(':');
+
+            host = name + '.bilivideo.com'
+                + (port ? ':' + port : '');
+        }
+
+        const u = new URL('https://' + host);
+
+        if (
+            !allowedHost(u.hostname)
+            || u.username
+            || u.password
+            || u.pathname !== '/'
+            || u.search
+            || u.hash
+        ) {
+            throw new Error('不是有效的媒体 CDN 域名');
+        }
+
+        return u;
+    }
+
+    function rewriteURL(input, id) {
+        const original = mediaURL(input);
+
+        if (!original || !id || id === 'original') {
+            return String(input);
+        }
+
+        const target = parseTarget(id);
+
+        // 删除原始 CDN 端口
+        original.port = '';
+
+        // 替换 hostname
+        original.hostname = target.hostname;
+
+        // 仅使用目标节点指定的端口
+        original.port = target.port || '';
+
+        if (
+            /(^|\.)bilivideo\.(com|cn)$/i.test(
+                target.hostname
+            )
+        ) {
+            original.pathname = original.pathname.replace(
+                /^\/v1\/resource\/(?=upgcxcode\/)/,
+                '/'
+            );
+        }
+
+        // 不重新构造签名参数
+        return original.href;
+    }
+
+    // ============================================================
+    // 4. 配置加载及异常配置保护
+    // ============================================================
+
+    function normalizeConfig(raw) {
+        if (!raw || typeof raw !== 'object') {
+            raw = {};
+        }
+
+        const result = {
+            ...defaults,
+
+            selected: [...defaults.selected],
+            custom: []
+        };
+
+        const modes = [
+            'original',
+            'direct',
+            'single',
+            'multi',
+            'auto'
+        ];
+
+        if (modes.includes(raw.mode)) {
+            result.mode = raw.mode;
+        }
+
+        const fields = {
+            testSeconds: [1, 30],
+            timeout: [1000, 30000],
+            firstSize: [16, 4096],
+            chunkSize: [64, 8192],
+            minParallel: [1, 16],
+            maxParallel: [1, 16],
+            memory: [8, 512]
+        };
+
+        for (const [key, range] of Object.entries(fields)) {
+            result[key] = safeInteger(
+                raw[key],
+                range[0],
+                range[1],
+                defaults[key]
+            );
+        }
+
+        for (const key of [
+            'smallFirst',
+            'adaptive',
+            'failover',
+            'fallback'
+        ]) {
+            if (typeof raw[key] === 'boolean') {
+                result[key] = raw[key];
+            }
+        }
+
+        result.minParallel = Math.min(
+            result.minParallel,
+            result.maxParallel
+        );
+
+        result.firstSize = Math.min(
+            result.firstSize,
+            result.chunkSize
+        );
+
+        const known = new Set(nodes.map(n => n[0]));
+
+        if (Array.isArray(raw.custom)) {
+            for (const item of raw.custom.slice(0, 256)) {
+                if (
+                    !Array.isArray(item)
+                    || typeof item[0] !== 'string'
+                    || typeof item[1] !== 'string'
+                ) {
+                    continue;
+                }
+
+                const id = item[0].trim();
+                const name = item[1].trim();
+
+                if (
+                    !id
+                    || !name
+                    || known.has(id)
+                ) {
+                    continue;
+                }
+
+                try {
+                    parseTarget(id);
+
+                    known.add(id);
+
+                    result.custom.push([
+                        id,
+                        name.slice(0, 128)
+                    ]);
+                } catch {
+                    // 忽略无效自定义节点
+                }
+            }
+        }
+
+        if (
+            typeof raw.main === 'string'
+            && known.has(raw.main)
+        ) {
+            result.main = raw.main;
+        }
+
+        if (Array.isArray(raw.selected)) {
+            result.selected = [
+                ...new Set(
+                    raw.selected.filter(
+                        id => typeof id === 'string'
+                            && known.has(id)
+                    )
+                )
+            ];
+        }
+
+        if (!result.selected.length) {
+            result.selected = [result.main];
+        }
+
+        return result;
+    }
+
+    let config;
+
+    try {
+        config = normalizeConfig(
+            JSON.parse(
+                localStorage.getItem(KEY) || '{}'
+            )
+        );
+    } catch {
+        config = normalizeConfig({});
+    }
+
+    function saveConfig() {
+        localStorage.setItem(
+            KEY,
+            JSON.stringify(config)
+        );
+    }
+
+    function allNodes() {
+        return [
+            ...nodes,
+            ...config.custom
+        ];
+    }
+
+    function nodeName(id) {
+        return allNodes().find(
+            n => n[0] === id
+        )?.[1] || id;
+    }
+
+    const state = {
+        active: 0,
+        memory: 0,
+        downloaded: 0,
+        speed: 0,
+
+        parallel: config.adaptive
+            ? config.minParallel
+            : config.maxParallel,
+
+        failures: 0,
+        switched: 0,
+        current: '原始 CDN',
+
+        mediaURL: '',
+
+        testing: false,
+        testController: null,
+
+        results: new Map(),
+        health: new Map()
+    };
+
+    function rememberMedia(input) {
+        const url = mediaURL(input);
+
+        if (url) {
+            state.mediaURL = url.href;
+        }
+    }
+
+    function discoverMedia() {
+        const list = performance.getEntriesByType(
+            'resource'
+        );
+
+        for (let i = list.length - 1; i >= 0; i--) {
+            const url = mediaURL(list[i].name);
+
+            if (url) return url.href;
+        }
+
+        return state.mediaURL;
+    }
+
+    // ============================================================
+    // 5. 统一请求生命周期管理
+    // ============================================================
+
+    let pageController = new AbortController();
+
+    let pageStopped = false;
+    let startupTime = performance.now();
+
+    const activeRequests = new Set();
+    const activeStreams = new Set();
+
+    function startupProtected() {
+        return performance.now() - startupTime
+            < PROTECTION.STARTUP_MS;
+    }
+
+    function safeAbort(controller, reason) {
+        if (!controller || controller.signal.aborted) {
+            return;
+        }
+
+        try {
+            controller.abort(reason);
+        } catch {
+            // 忽略已经失效的请求
+        }
+    }
+
+    function releaseReader(reader) {
+        if (!reader) return;
+
+        try {
+            reader.releaseLock();
+        } catch {
+            // 已释放或仍存在未完成的读取
+        }
+    }
+
+    /*
+     * 管理脚本完全持有的下载任务。
+     *
+     * 正常结束：
+     *   finish() 只清理监听器、计时器和注册信息。
+     *
+     * 异常结束：
+     *   abort() 中止网络请求，再执行 finish()。
+     */
+
+    function createManagedRequest(parentSignal) {
+        const controller = new AbortController();
+
+        const currentPageSignal =
+            pageController.signal;
+
+        let finished = false;
+        let timer = null;
+        let timedOut = false;
+
+        const onParentAbort = () => {
+            safeAbort(
+                controller,
+                parentSignal?.reason || abortError()
+            );
+        };
+
+        const onPageAbort = () => {
+            safeAbort(
+                controller,
+                abortError('Page closed')
+            );
+        };
+
+        const task = {
+            controller,
+
+            signal: controller.signal,
+
+            get timedOut() {
+                return timedOut;
+            },
+
+            resetTimeout(ms) {
+                if (
+                    finished
+                    || controller.signal.aborted
+                ) {
+                    return;
+                }
+
+                if (timer !== null) {
+                    clearTimeout(timer);
+                }
+
+                timer = setTimeout(() => {
+                    timer = null;
+
+                    if (finished) return;
+
+                    timedOut = true;
+
+                    safeAbort(
+                        controller,
+                        timeoutError('下载超时')
+                    );
+                }, ms);
+            },
+
+            abort(reason = abortError()) {
+                if (finished) return;
+
+                safeAbort(controller, reason);
+            },
+
+            finish() {
+                if (finished) return;
+
+                finished = true;
+
+                if (timer !== null) {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+
+                parentSignal?.removeEventListener(
+                    'abort',
+                    onParentAbort
+                );
+
+                currentPageSignal.removeEventListener(
+                    'abort',
+                    onPageAbort
+                );
+
+                activeRequests.delete(task);
+            }
+        };
+
+        activeRequests.add(task);
+
+        if (
+            pageStopped
+            || currentPageSignal.aborted
+        ) {
+            onPageAbort();
+        } else {
+            currentPageSignal.addEventListener(
+                'abort',
+                onPageAbort,
+                { once: true }
+            );
+        }
+
+        if (parentSignal) {
+            if (parentSignal.aborted) {
+                onParentAbort();
+            } else {
+                parentSignal.addEventListener(
+                    'abort',
+                    onParentAbort,
+                    { once: true }
+                );
+            }
+        }
+
+        return task;
+    }
+
+    // ============================================================
+    // 6. 共享内存预算和分片数量限制
+    // ============================================================
+
+    const memoryPool = {
+        parts: 0,
+
+        get limit() {
+            return config.memory * MB;
+        },
+
+        get maxParts() {
+            return Math.min(
+                PROTECTION.MAX_BUFFERED_PARTS,
+                Math.max(
+                    PROTECTION.MAX_STREAMS,
+                    config.maxParallel * 2
+                )
+            );
+        },
+
+        reserve(size) {
+            if (
+                !Number.isSafeInteger(size)
+                || size <= 0
+            ) {
+                return false;
+            }
+
+            if (
+                state.memory + size > this.limit
+                || this.parts >= this.maxParts
+            ) {
+                return false;
+            }
+
+            state.memory += size;
+            this.parts++;
+
+            return true;
+        },
+
+        release(size) {
+            if (
+                !Number.isSafeInteger(size)
+                || size <= 0
+            ) {
+                return;
+            }
+
+            state.memory = Math.max(
+                0,
+                state.memory - size
+            );
+
+            this.parts = Math.max(
+                0,
+                this.parts - 1
+            );
+
+            scheduler.wake();
+        },
+
+        available() {
+            return Math.max(
+                0,
+                this.limit - state.memory
+            );
+        }
+    };
+
+    // ============================================================
+    // 7. 事件驱动全局调度器
+    // ============================================================
+
+    /*
+     * 不再通过每个流独立的 50ms 定时器轮询。
+     *
+     * 仅在下列事件发生时调度：
+     *
+     * 1. 分片下载完成
+     * 2. 分片内存释放
+     * 3. 并发槽释放
+     * 4. 播放器读取数据
+     * 5. 自适应并发改变
+     */
+
+    const scheduler = {
+        occupied: 0,
+        pending: false,
+        cursor: 0,
+
+        get limit() {
+            return config.adaptive
+                ? state.parallel
+                : config.maxParallel;
+        },
+
+        trySlot() {
+            if (
+                pageStopped
+                || this.occupied >= this.limit
+            ) {
+                return false;
+            }
+
+            this.occupied++;
+
+            return true;
+        },
+
+        releaseSlot() {
+            this.occupied = Math.max(
+                0,
+                this.occupied - 1
+            );
+
+            this.wake();
+        },
+
+        wake() {
+            if (
+                this.pending
+                || pageStopped
+                || !activeStreams.size
+            ) {
+                return;
+            }
+
+            this.pending = true;
+
+            queueMicrotask(() => {
+                this.pending = false;
+
+                if (pageStopped) return;
+
+                const streams = [
+                    ...activeStreams
+                ];
+
+                if (!streams.length) return;
+
+                const start =
+                    this.cursor % streams.length;
+
+                this.cursor =
+                    (start + 1) % streams.length;
+
+                // 轮转调度，避免一个流长期独占资源
+                for (let i = 0; i < streams.length; i++) {
+                    const job = streams[
+                        (start + i) % streams.length
+                    ];
+
+                    if (
+                        !job
+                        || job.closed
+                        || !activeStreams.has(job)
+                    ) {
+                        continue;
+                    }
+
+                    try {
+                        job.pump();
+                    } catch (error) {
+                        job.fail(error);
+                    }
+                }
+            });
+        }
+    };
+
+    // ============================================================
+    // 8. 节点健康状态
+    // ============================================================
+
+    function health(id) {
+        if (!state.health.has(id)) {
+            state.health.set(id, {
+                speed: 0,
+                failures: 0,
+                active: 0,
+                cooldown: 0
+            });
+        }
+
+        return state.health.get(id);
+    }
+
+    function success(id, size, ms) {
+        const h = health(id);
+
+        const speed = size / (
+            Math.max(1, ms) / 1000
+        );
+
+        h.speed = h.speed
+            ? h.speed * 0.7 + speed * 0.3
+            : speed;
+
+        h.failures = 0;
+        h.cooldown = 0;
+    }
+
+    function failure(id) {
+        const h = health(id);
+
+        h.failures++;
+        state.failures++;
+
+        h.cooldown = Date.now()
+            + Math.min(
+                30000,
+                3000 * h.failures
+            );
+    }
+
+    function rankedNodes() {
+        const ids = [
+            ...new Set(config.selected)
+        ];
+
+        return ids.sort((a, b) => {
+            const score = id => {
+                const h = health(id);
+                const r = state.results.get(id);
+
+                if (h.cooldown > Date.now()) {
+                    return -1;
+                }
+
+                const speed =
+                    h.speed || r?.speed || MB;
+
+                return speed / (1 + h.active);
+            };
+
+            return score(b) - score(a);
+        });
+    }
+
+    function primaryNode() {
+        if (config.mode === 'auto') {
+            return rankedNodes().find(
+                id => health(id).cooldown <= Date.now()
+            ) || config.main;
+        }
+
+        return config.main;
+    }
+
+    function candidates(first) {
+        const primary = primaryNode();
+
+        let list;
+
+        if (
+            config.mode === 'multi'
+            && !first
+        ) {
+            list = rankedNodes().filter(
+                id => health(id).cooldown <= Date.now()
+            );
+
+            if (!list.length) {
+                list = [primary];
+            }
+        } else {
+            list = [primary];
+        }
+
+        if (config.failover) {
+            list.push(
+                ...rankedNodes().filter(
+                    id => health(id).cooldown
+                        <= Date.now()
+                )
+            );
+        } else {
+            list = list.slice(0, 1);
+        }
+
+        if (config.fallback) {
+            list.push('original');
+        }
+
+        return [...new Set(list)];
+    }
+
+    // ============================================================
+    // 9. 自适应并发控制
+    // ============================================================
+
+    let previousBytes = 0;
+    let previousSpeed = 0;
+    let previousFailures = 0;
+
+    let sampleTime = performance.now();
+    let statsTimer = null;
+
+    function sampleStats() {
+        if (pageStopped) return;
+
+        const now = performance.now();
+
+        const seconds =
+            (now - sampleTime) / 1000;
+
+        const speed =
+            (state.downloaded - previousBytes)
+            / Math.max(0.1, seconds);
+
+        state.speed = speed;
+
+        const oldParallel = state.parallel;
+
+        if (
+            config.adaptive
+            && state.active > 0
+            && !state.testing
+        ) {
+            if (
+                state.failures > previousFailures
+                || state.memory > memoryPool.limit * 0.85
+            ) {
+                state.parallel--;
+            } else if (
+                speed > 0
+                && (
+                    !previousSpeed
+                    || speed > previousSpeed * 1.08
+                )
+            ) {
+                state.parallel++;
+            } else if (
+                previousSpeed > 0
+                && speed < previousSpeed * 0.65
+            ) {
+                state.parallel--;
+            }
+
+            state.parallel = clamp(
+                state.parallel,
+                config.minParallel,
+                config.maxParallel
+            );
+        } else if (!config.adaptive) {
+            state.parallel = config.maxParallel;
+        }
+
+        if (oldParallel !== state.parallel) {
+            scheduler.wake();
+        }
+
+        previousSpeed = speed;
+        previousBytes = state.downloaded;
+        previousFailures = state.failures;
+
+        sampleTime = now;
+
+        updateStats();
+    }
+
+    function startStatsTimer() {
+        if (statsTimer !== null) return;
+
+        statsTimer = setInterval(
+            sampleStats,
+            1000
+        );
+    }
+
+    function stopStatsTimer() {
+        if (statsTimer === null) return;
+
+        clearInterval(statsTimer);
+        statsTimer = null;
+    }
+
+    // ============================================================
+    // 10. 节点真实下载测速
+    // ============================================================
+
+    async function testNode(
+        id,
+        source,
+        parentSignal
+    ) {
+        const task = createManagedRequest(
+            parentSignal
+        );
+
+        const start = performance.now();
+
+        let bytes = 0;
+        let ttfb = 0;
+        let error = '';
+
+        let reader = null;
+
+        // 是否真正读取到响应体结束
+        let bodyFinished = false;
+
+        task.resetTimeout(
+            config.testSeconds * 1000
+        );
+
+        try {
+            if (task.signal.aborted) {
+                throw task.signal.reason
+                    || abortError();
+            }
+
+            const response = await nativeFetch(
+                rewriteURL(source, id),
+                {
+                    method: 'GET',
+
+                    headers: {
+                        Range: 'bytes=0-16777215'
+                    },
+
+                    cache: 'no-store',
+                    credentials: 'omit',
+                    redirect: 'error',
+                    signal: task.signal
+                }
+            );
+
+            if (![200, 206].includes(response.status)) {
+                throw new Error(
+                    'HTTP ' + response.status
+                );
+            }
+
+            const type = response.headers.get(
+                'content-type'
+            ) || '';
+
+            if (/html|json|text\//i.test(type)) {
+                throw new Error('返回非媒体内容');
+            }
+
+            if (!response.body) {
+                throw new Error('无响应数据');
+            }
+
+            reader = response.body.getReader();
+
+            while (true) {
+                const {
+                    done,
+                    value
+                } = await reader.read();
+
+                if (done) {
+                    bodyFinished = true;
+                    break;
+                }
+
+                if (!value?.byteLength) continue;
+
+                if (!ttfb) {
+                    ttfb = performance.now() - start;
+                }
+
+                bytes += value.byteLength;
+
+                if (bytes >= 16 * MB) {
+                    break;
+                }
+            }
+        } catch (e) {
+            error = task.timedOut
+                ? '测速结束'
+                : task.signal.aborted
+                    ? '超时或停止'
+                    : e.message;
+        } finally {
+            /*
+             * 只有未读取完成时才中止。
+             * 包括达到测速上限、异常退出等情况。
+             */
+            if (
+                !bodyFinished
+                && !task.signal.aborted
+            ) {
+                task.abort();
+            }
+
+            releaseReader(reader);
+            reader = null;
+
+            task.finish();
+        }
+
+        const elapsed = Math.max(
+            0.001,
+            (performance.now() - start) / 1000
+        );
+
+        const result = {
+            usable: bytes > 0,
+            bytes,
+            speed: bytes / elapsed,
+            ttfb: Math.round(ttfb),
+            error
+        };
+
+        if (!pageStopped) {
+            state.results.set(id, result);
+
+            if (result.usable) {
+                success(
+                    id,
+                    bytes,
+                    elapsed * 1000
+                );
+            }
+        }
+
+        return result;
+    }
+
+    async function runTests(selectedOnly = false) {
+        if (
+            state.testing
+            || pageStopped
+        ) {
+            return;
+        }
+
+        const source =
+            state.mediaURL || discoverMedia();
+
+        if (!source) {
+            alert(
+                '请先播放视频，等待播放器产生 .m4s 请求。'
+            );
+
+            return;
+        }
+
+        const ids = selectedOnly
+            ? [...config.selected]
+            : allNodes().map(n => n[0]);
+
+        if (!ids.length) {
+            alert('请先选择分片服务器并保存设置。');
+            return;
+        }
+
+        state.testing = true;
+
+        const controller = new AbortController();
+
+        state.testController = controller;
+
+        const signal = controller.signal;
+
+        try {
+            // 顺序测速，避免节点之间争抢带宽
+            for (const id of ids) {
+                if (
+                    signal.aborted
+                    || pageStopped
+                ) {
+                    break;
+                }
+
+                state.results.set(id, {
+                    testing: true
+                });
+
+                renderNodes();
+
+                await testNode(
+                    id,
+                    source,
+                    signal
+                );
+
+                if (pageStopped) break;
+
+                renderNodes();
+            }
+
+            if (
+                !signal.aborted
+                && !pageStopped
+            ) {
+                renderNodes(true);
+            }
+        } finally {
+            if (
+                state.testController === controller
+            ) {
+                state.testing = false;
+                state.testController = null;
+            }
+
+            updateStats();
+        }
+    }
+
+    // ============================================================
+    // 11. Range 解析
+    // ============================================================
+
+    function parseRange(value) {
+        const match =
+            /^bytes=(\d+)-(\d+)$/i.exec(
+                value || ''
+            );
+
+        if (!match) return null;
+
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+
+        const size = end - start + 1;
+
+        if (
+            !Number.isSafeInteger(start)
+            || !Number.isSafeInteger(end)
+            || !Number.isSafeInteger(size)
+            || start < 0
+            || end < start
+            || end >= Number.MAX_SAFE_INTEGER
+            || size <= 0
+        ) {
+            return null;
+        }
+
+        return {
+            start,
+            end,
+            size
+        };
+    }
+
+    // ============================================================
+    // 12. 分片下载生命周期
+    // ============================================================
+
+    async function downloadPart(
+        request,
+        part,
+        id,
+        parentSignal,
+        expectedTotal,
+        onProgress
+    ) {
+        if (
+            parentSignal.aborted
+            || pageStopped
+        ) {
+            throw parentSignal.reason
+                || abortError();
+        }
+
+        const task = createManagedRequest(
+            parentSignal
+        );
+
+        const h = health(id);
+
+        h.active++;
+        state.active++;
+
+        state.current = id === 'original'
+            ? '原始 CDN'
+            : nodeName(id);
+
+        const started = performance.now();
+
+        let reader = null;
+        let bodyFinished = false;
+
+        try {
+            task.resetTimeout(config.timeout);
+
+            const headers = new Headers();
+
+            headers.set(
+                'Range',
+                `bytes=${part.start}-${part.end}`
+            );
+
+            const response = await nativeFetch(
+                rewriteURL(request.url, id),
+                {
+                    method: 'GET',
+                    headers,
+
+                    credentials: id === 'original'
+                        ? request.credentials
+                        : 'omit',
+
+                    mode: 'cors',
+                    redirect: 'error',
+                    signal: task.signal
+                }
+            );
+
+            if (response.status !== 206) {
+                throw new Error(
+                    '不支持分片 HTTP '
+                    + response.status
+                );
+            }
+
+            const contentRange =
+                response.headers.get('content-range');
+
+            const rangeMatch =
+                /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(
+                    contentRange || ''
+                );
+
+            if (
+                !rangeMatch
+                || Number(rangeMatch[1]) !== part.start
+                || Number(rangeMatch[2]) !== part.end
+            ) {
+                throw new Error(
+                    'Content-Range 不匹配或不可读取'
+                );
+            }
+
+            const total = Number(rangeMatch[3]);
+
+            if (
+                !Number.isSafeInteger(total)
+                || total <= part.end
+                || (
+                    expectedTotal
+                    && expectedTotal !== total
+                )
+            ) {
+                throw new Error(
+                    '媒体文件长度不一致'
+                );
+            }
+
+            if (!response.body) {
+                throw new Error('媒体响应为空');
+            }
+
+            if (
+                parentSignal.aborted
+                || task.signal.aborted
+            ) {
+                throw task.signal.reason
+                    || abortError();
+            }
+
+            const lengthHeader =
+                response.headers.get('content-length');
+
+            if (lengthHeader !== null) {
+                const advertised =
+                    Number(lengthHeader);
+
+                if (
+                    Number.isSafeInteger(advertised)
+                    && advertised !== part.size
+                ) {
+                    throw new Error(
+                        'Content-Length 不匹配'
+                    );
+                }
+            }
+
+            // 只申请已取得预算的分片大小
+            const buffer =
+                new Uint8Array(part.size);
+
+            reader = response.body.getReader();
+
+            let offset = 0;
+
+            while (true) {
+                if (
+                    parentSignal.aborted
+                    || task.signal.aborted
+                ) {
+                    throw task.signal.reason
+                        || abortError();
+                }
+
+                task.resetTimeout(config.timeout);
+
+                const {
+                    done,
+                    value
+                } = await reader.read();
+
+                if (done) {
+                    bodyFinished = true;
+                    break;
+                }
+
+                if (!value?.byteLength) continue;
+
+                if (
+                    offset + value.byteLength
+                    > part.size
+                ) {
+                    throw new Error(
+                        '分片超出预期大小'
+                    );
+                }
+
+                buffer.set(value, offset);
+
+                offset += value.byteLength;
+
+                state.downloaded += value.byteLength;
+
+                onProgress?.();
+            }
+
+            if (offset !== part.size) {
+                throw new Error('分片数据不完整');
+            }
+
+            if (
+                parentSignal.aborted
+                || task.signal.aborted
+            ) {
+                throw task.signal.reason
+                    || abortError();
+            }
+
+            success(
+                id,
+                offset,
+                performance.now() - started
+            );
+
+            return {
+                data: buffer,
+                total,
+
+                type: response.headers.get(
+                    'content-type'
+                ) || 'application/octet-stream'
+            };
+        } catch (error) {
+            if (task.timedOut) {
+                throw timeoutError('分片下载超时');
+            }
+
+            throw error;
+        } finally {
+            /*
+             * 正常读取完成时：
+             * 不执行 reader.cancel()
+             * 不执行 controller.abort()
+             */
+
+            if (
+                !bodyFinished
+                && !task.signal.aborted
+            ) {
+                task.abort();
+            }
+
+            releaseReader(reader);
+            reader = null;
+
+            task.finish();
+
+            h.active = Math.max(
+                0,
+                h.active - 1
+            );
+
+            state.active = Math.max(
+                0,
+                state.active - 1
+            );
+        }
+    }
+
+    // ============================================================
+    // 13. 分片故障切换
+    // ============================================================
+
+    async function downloadWithFallback(
+        request,
+        part,
+        signal,
+        total,
+        onProgress
+    ) {
+        const ids = candidates(
+            part.index === 0
+        );
+
+        let lastError;
+
+        for (let i = 0; i < ids.length; i++) {
+            if (
+                signal.aborted
+                || pageStopped
+            ) {
+                throw signal.reason
+                    || abortError();
+            }
+
+            const id = ids[i];
+
+            try {
+                const result = await downloadPart(
+                    request,
+                    part,
+                    id,
+                    signal,
+                    total,
+                    onProgress
+                );
+
+                if (i > 0) {
+                    state.switched++;
+                }
+
+                return result;
+            } catch (e) {
+                /*
+                 * 播放器主动中止不属于 CDN 故障。
+                 */
+                if (
+                    signal.aborted
+                    || pageStopped
+                ) {
+                    throw signal.reason || e;
+                }
+
+                lastError = e;
+
+                failure(id);
+            }
+        }
+
+        throw lastError
+            || new Error('无可用节点');
+    }
+
+    // ============================================================
+    // 14. 普通 CDN 重定向
+    // ============================================================
+
+    /*
+     * 普通下载直接向播放器返回浏览器原生 Response。
+     *
+     * 不使用额外 ReadableStream 包装。
+     *
+     * AbortSignal.any() 会保留播放器取消信号，
+     * 响应头返回后不解除播放器的取消关联。
+     */
+
+    async function directFetch(request) {
+        if (
+            request.signal.aborted
+            || pageStopped
+        ) {
+            throw request.signal.reason
+                || abortError();
+        }
+
+        const ids = candidates(true);
+
+        const currentPageSignal =
+            pageController.signal;
+
+        let lastError;
+
+        for (const id of ids) {
+            if (
+                request.signal.aborted
+                || currentPageSignal.aborted
+                || pageStopped
+            ) {
+                throw request.signal.reason
+                    || abortError();
+            }
+
+            if (id === 'original') {
+                state.current = '原始 CDN';
+
+                return originalFetch(request);
+            }
+
+            const controller =
+                new AbortController();
+
+            let timer = null;
+
+            /*
+             * 旧浏览器不支持 AbortSignal.any 时，
+             * 优先保持播放器原始取消能力。
+             */
+            const signal = supportsSignalAny
+                ? AbortSignal.any([
+                    request.signal,
+                    currentPageSignal,
+                    controller.signal
+                ])
+                : request.signal;
+
+            if (supportsSignalAny) {
+                timer = setTimeout(() => {
+                    safeAbort(
+                        controller,
+                        timeoutError(
+                            'CDN 响应超时'
+                        )
+                    );
+                }, config.timeout);
+            }
+
+            try {
+                const headers = new Headers();
+
+                const range =
+                    request.headers.get('range');
+
+                if (range) {
+                    headers.set('Range', range);
+                }
+
+                const response = await nativeFetch(
+                    rewriteURL(request.url, id),
+                    {
+                        method: 'GET',
+                        headers,
+                        credentials: 'omit',
+                        mode: 'cors',
+                        redirect: 'error',
+                        signal
+                    }
+                );
+
+                if (
+                    !response.ok
+                    || (
+                        range
+                        && response.status !== 206
+                    )
+                ) {
+                    /*
+                     * 此响应不会交给播放器，
+                     * 主动丢弃其剩余响应体。
+                     */
+                    if (supportsSignalAny) {
+                        safeAbort(
+                            controller,
+                            abortError(
+                                'Discarded response'
+                            )
+                        );
+                    } else {
+                        response.body?.cancel()
+                            .catch(() => {});
+                    }
+
+                    throw new Error(
+                        'HTTP ' + response.status
+                    );
+                }
+
+                if (
+                    request.signal.aborted
+                    || currentPageSignal.aborted
+                ) {
+                    throw request.signal.reason
+                        || abortError();
+                }
+
+                state.current = nodeName(id);
+
+                /*
+                 * 返回原生 Response。
+                 * 不关闭、不取消、不解除原始取消信号。
+                 */
+                return response;
+            } catch (e) {
+                if (
+                    request.signal.aborted
+                    || currentPageSignal.aborted
+                    || pageStopped
+                ) {
+                    throw request.signal.reason || e;
+                }
+
+                failure(id);
+                state.switched++;
+
+                lastError = e;
+            } finally {
+                if (timer !== null) {
+                    clearTimeout(timer);
+                }
+            }
+        }
+
+        throw lastError
+            || new Error('CDN 请求失败');
+    }
+
+    function originalFetch(request) {
+        if (
+            request.signal.aborted
+            || pageStopped
+        ) {
+            return Promise.reject(
+                request.signal.reason
+                || abortError()
+            );
+        }
+
+        if (!supportsSignalAny) {
+            return nativeFetch(request);
+        }
+
+        return nativeFetch(request, {
+            signal: AbortSignal.any([
+                request.signal,
+                pageController.signal
+            ])
+        });
+    }
+
+    // ============================================================
+    // 15. 安全分片生成器
+    // ============================================================
+
+    /*
+     * 不再一次性生成整个 parts 数组。
+     * 只根据分片索引按需生成描述对象。
+     */
+
+    function makePartPlan(range) {
+        const chunkSize =
+            config.chunkSize * KB;
+
+        const firstSize = config.smallFirst
+            ? config.firstSize * KB
+            : chunkSize;
+
+        if (
+            !Number.isSafeInteger(chunkSize)
+            || !Number.isSafeInteger(firstSize)
+            || chunkSize <= 0
+            || firstSize <= 0
+            || range.size <= 0
+        ) {
+            return null;
+        }
+
+        const firstLength = Math.min(
+            firstSize,
+            range.size
+        );
+
+        const remaining =
+            range.size - firstLength;
+
+        const count =
+            1 + Math.ceil(
+                remaining / chunkSize
+            );
+
+        if (
+            !Number.isSafeInteger(count)
+            || count < 1
+            || count > PROTECTION.MAX_PARTS
+        ) {
+            return null;
+        }
+
+        return {
+            count,
+
+            get(index) {
+                if (
+                    !Number.isSafeInteger(index)
+                    || index < 0
+                    || index >= count
+                ) {
+                    return null;
+                }
+
+                const start = index === 0
+                    ? range.start
+                    : range.start
+                        + firstLength
+                        + (index - 1) * chunkSize;
+
+                const size = index === 0
+                    ? firstLength
+                    : chunkSize;
+
+                const end = Math.min(
+                    range.end,
+                    start + size - 1
+                );
+
+                return {
+                    index,
+                    start,
+                    end,
+                    size: end - start + 1
+                };
+            }
+        };
+    }
+
+    // ============================================================
+    // 16. 流式并行下载调度器
+    // ============================================================
+
+    async function parallelFetch(request, range) {
+        if (
+            request.signal.aborted
+            || pageStopped
+        ) {
+            throw request.signal.reason
+                || abortError();
+        }
+
+        // 初始化保护
+        if (
+            startupProtected()
+            || !supportsStreams
+            || activeStreams.size
+                >= PROTECTION.MAX_STREAMS
+        ) {
+            return directFetch(request);
+        }
+
+        const plan = makePartPlan(range);
+
+        if (!plan || plan.count <= 1) {
+            return directFetch(request);
+        }
+
+        const first = plan.get(0);
+
+        if (
+            !first
+            || first.size > memoryPool.limit
+        ) {
+            return directFetch(request);
+        }
+
+        /*
+         * 首分片无法获得资源时，
+         * 不创建等待中的空流，直接普通下载。
+         */
+
+        if (!scheduler.trySlot()) {
+            return directFetch(request);
+        }
+
+        if (!memoryPool.reserve(first.size)) {
+            scheduler.releaseSlot();
+
+            return directFetch(request);
+        }
+
+        const controller =
+            new AbortController();
+
+        const signal = controller.signal;
+
+        let closed = false;
+        let terminalError = null;
+
+        let streamController = null;
+
+        let total = 0;
+        let type = '';
+
+        let nextStart = 1;
+        let nextWrite = 0;
+
+        let pumping = false;
+
+        /*
+         * completed：
+         * 已经完成但尚未交给播放器的分片。
+         *
+         * reserved：
+         * 仍然占用预算的分片。
+         *
+         * inflight：
+         * 已取得预算且仍在下载中的分片。
+         */
+
+        const completed = new Map();
+        const reserved = new Map();
+        const inflight = new Set();
+
+        reserved.set(0, first.size);
+        inflight.add(0);
+
+        /*
+         * highWaterMark 为 1。
+         * 记录已经进入流队列、但可能尚未被读取的分片。
+         */
+        let queuedIndex = null;
+
+        let stallTimer = null;
+        let lastProgress = performance.now();
+
+        const stallTimeout = clamp(
+            config.timeout * 6,
+            PROTECTION.MIN_STALL_MS,
+            PROTECTION.MAX_STALL_MS
+        );
+
+        function touch() {
+            if (closed) return;
+
+            lastProgress = performance.now();
+        }
+
+        function armStallTimer(delay = stallTimeout) {
+            if (
+                closed
+                || stallTimer !== null
+            ) {
+                return;
+            }
+
+            stallTimer = setTimeout(() => {
+                stallTimer = null;
+
+                if (closed) return;
+
+                const elapsed =
+                    performance.now() - lastProgress;
+
+                if (elapsed >= stallTimeout) {
+                    fail(
+                        timeoutError(
+                            '媒体流长时间没有进展'
+                        )
+                    );
+
+                    return;
+                }
+
+                armStallTimer(
+                    Math.max(
+                        1000,
+                        stallTimeout - elapsed
+                    )
+                );
+            }, delay);
+        }
+
+        function reserve(part) {
+            if (
+                closed
+                || reserved.has(part.index)
+            ) {
+                return false;
+            }
+
+            if (!memoryPool.reserve(part.size)) {
+                return false;
+            }
+
+            reserved.set(
+                part.index,
+                part.size
+            );
+
+            return true;
+        }
+
+        function release(index) {
+            const size = reserved.get(index);
+
+            if (size === undefined) return;
+
+            reserved.delete(index);
+
+            memoryPool.release(size);
+        }
+
+        function releaseConsumedQueue() {
+            if (
+                queuedIndex === null
+                || !streamController
+                || closed
+            ) {
+                return;
+            }
+
+            /*
+             * desiredSize > 0 表示队列已经有空间。
+             * 上一个进入队列的分片已从队列中取出。
+             */
+            if (streamController.desiredSize > 0) {
+                const index = queuedIndex;
+
+                queuedIndex = null;
+
+                release(index);
+                touch();
+            }
+        }
+
+        /*
+         * 统一结束资源。
+         *
+         * mode:
+         *   normal：正常完成
+         *   cancel：播放器取消
+         *   error：下载错误或超时
+         */
+
+        function terminate(mode, reason) {
+            if (closed) return;
+
+            closed = true;
+
+            terminalError =
+                mode === 'normal'
+                    ? null
+                    : reason || abortError();
+
+            activeStreams.delete(job);
+
+            if (stallTimer !== null) {
+                clearTimeout(stallTimer);
+                stallTimer = null;
+            }
+
+            request.signal.removeEventListener(
+                'abort',
+                onAbort
+            );
+
+            /*
+             * 正常完成不执行 abort。
+             * 取消或失败才中止剩余网络任务。
+             */
+            if (mode !== 'normal') {
+                safeAbort(
+                    controller,
+                    terminalError
+                );
+            }
+
+            completed.clear();
+
+            /*
+             * 在途分片仍可能持有 Uint8Array。
+             * 等待各自 finally 后再释放其预算，
+             * 防止提前释放导致短时超预算。
+             */
+            for (const index of [
+                ...reserved.keys()
+            ]) {
+                if (!inflight.has(index)) {
+                    release(index);
+                }
+            }
+
+            queuedIndex = null;
+
+            const target = streamController;
+
+            streamController = null;
+
+            if (target) {
+                try {
+                    if (mode === 'normal') {
+                        target.close();
+                    } else if (mode === 'error') {
+                        target.error(terminalError);
+                    }
+
+                    /*
+                     * cancel 模式下，
+                     * ReadableStream 已经由消费者取消，
+                     * 不重复 close/error。
+                     */
+                } catch {
+                    // 流可能已经被浏览器关闭
+                }
+            }
+
+            scheduler.wake();
+        }
+
+        function fail(error) {
+            terminate(
+                'error',
+                error || new Error('媒体流异常')
+            );
+        }
+
+        function onAbort() {
+            fail(
+                request.signal.reason
+                || abortError()
+            );
+        }
+
+        function cancel(reason) {
+            terminate(
+                'cancel',
+                reason || abortError()
+            );
+        }
+
+        function finish() {
+            terminate('normal');
+        }
+
+        /*
+         * 调度下一个分片。
+         *
+         * 每轮每个媒体流最多启动一个，
+         * 由全局调度器轮转分配剩余资源。
+         */
+
+        function launchNext() {
+            if (
+                closed
+                || signal.aborted
+                || !streamController
+                || streamController.desiredSize <= 0
+            ) {
+                return false;
+            }
+
+            if (nextStart >= plan.count) {
+                return false;
+            }
+
+            const windowSize = Math.min(
+                PROTECTION.MAX_WINDOW,
+                Math.max(
+                    1,
+                    state.parallel
+                )
+            );
+
+            if (
+                nextStart - nextWrite
+                >= windowSize
+            ) {
+                return false;
+            }
+
+            const part = plan.get(nextStart);
+
+            if (!part) {
+                fail(
+                    new Error('分片索引异常')
+                );
+
+                return false;
+            }
+
+            if (
+                part.size <= 0
+                || part.size > memoryPool.limit
+            ) {
+                fail(
+                    new Error('分片超出内存预算')
+                );
+
+                return false;
+            }
+
+            /*
+             * 先检查资源，避免内存不足时重复取得并发槽，
+             * 形成无意义的调度循环。
+             */
+            if (
+                part.size > memoryPool.available()
+                || memoryPool.parts
+                    >= memoryPool.maxParts
+            ) {
+                return false;
+            }
+
+            if (!scheduler.trySlot()) {
+                return false;
+            }
+
+            if (!reserve(part)) {
+                scheduler.releaseSlot();
+
+                return false;
+            }
+
+            inflight.add(part.index);
+            nextStart++;
+
+            downloadWithFallback(
+                request,
+                part,
+                signal,
+                total,
+                touch
+            ).then(result => {
+                if (
+                    closed
+                    || signal.aborted
+                ) {
+                    return;
+                }
+
+                completed.set(
+                    part.index,
+                    result.data
+                );
+
+                touch();
+            }).catch(error => {
+                if (!closed) {
+                    fail(error);
+                }
+            }).finally(() => {
+                inflight.delete(part.index);
+
+                if (closed) {
+                    release(part.index);
+                }
+
+                scheduler.releaseSlot();
+
+                if (!closed) {
+                    scheduler.wake();
+                }
+            });
+
+            return true;
+        }
+
+        function pump() {
+            if (
+                closed
+                || pumping
+                || !streamController
+            ) {
+                return;
+            }
+
+            if (
+                signal.aborted
+                || request.signal.aborted
+                || pageStopped
+            ) {
+                fail(
+                    request.signal.reason
+                    || signal.reason
+                    || abortError()
+                );
+
+                return;
+            }
+
+            pumping = true;
+
+            try {
+                releaseConsumedQueue();
+
+                /*
+                 * 严格按顺序交付已经完成的分片。
+                 */
+
+                while (
+                    !closed
+                    && completed.has(nextWrite)
+                    && streamController.desiredSize > 0
+                ) {
+                    const index = nextWrite;
+
+                    const buffer =
+                        completed.get(index);
+
+                    completed.delete(index);
+
+                    streamController.enqueue(
+                        buffer
+                    );
+
+                    nextWrite++;
+                    touch();
+
+                    /*
+                     * 可能直接满足播放器正在等待的 read()，
+                     * 也可能进入 ReadableStream 队列。
+                     */
+                    if (
+                        streamController.desiredSize
+                        > 0
+                    ) {
+                        release(index);
+                    } else {
+                        queuedIndex = index;
+                    }
+                }
+
+                if (closed) return;
+
+                /*
+                 * 最后一个分片如果还在流队列，
+                 * 等待播放器将它取出再释放预算。
+                 */
+                if (nextWrite === plan.count) {
+                    if (queuedIndex === null) {
+                        finish();
+                    }
+
+                    return;
+                }
+
+                /*
+                 * 严格背压：
+                 * 播放器不消费数据时，不启动新请求。
+                 */
+                if (
+                    streamController.desiredSize
+                    <= 0
+                ) {
+                    return;
+                }
+
+                if (launchNext()) {
+                    /*
+                     * 只有实际发起新任务时，
+                     * 才申请下一轮事件调度。
+                     */
+                    scheduler.wake();
+                }
+            } catch (error) {
+                fail(error);
+            } finally {
+                pumping = false;
+            }
+        }
+
+        const job = {
+            get closed() {
+                return closed;
+            },
+
+            pump,
+            fail,
+            cancel
+        };
+
+        activeStreams.add(job);
+
+        request.signal.addEventListener(
+            'abort',
+            onAbort,
+            { once: true }
+        );
+
+        if (request.signal.aborted) {
+            onAbort();
+        }
+
+        armStallTimer();
+
+        // ========================================================
+        // 首分片下载
+        // ========================================================
+
+        let firstResult;
+        let firstError = null;
+
+        try {
+            if (closed || signal.aborted) {
+                throw terminalError
+                    || abortError();
+            }
+
+            firstResult =
+                await downloadWithFallback(
+                    request,
+                    first,
+                    signal,
+                    undefined,
+                    touch
+                );
+        } catch (error) {
+            firstError = error;
+
+            if (!closed) {
+                fail(error);
+            }
+        } finally {
+            inflight.delete(0);
+
+            if (closed) {
+                release(0);
+            }
+
+            scheduler.releaseSlot();
+        }
+
+        if (firstError || closed) {
+            firstResult = null;
+
+            if (
+                request.signal.aborted
+                || pageStopped
+            ) {
+                throw request.signal.reason
+                    || terminalError
+                    || abortError();
+            }
+
+            if (config.fallback) {
+                return originalFetch(request);
+            }
+
+            throw firstError
+                || terminalError
+                || abortError();
+        }
+
+        if (!firstResult) {
+            const error =
+                new Error('首分片结果为空');
+
+            fail(error);
+
+            if (config.fallback) {
+                return originalFetch(request);
+            }
+
+            throw error;
+        }
+
+        total = firstResult.total;
+        type = firstResult.type;
+
+        /*
+         * 要求请求范围不能超过媒体文件总长。
+         */
+        if (
+            range.end >= total
+            || !Number.isSafeInteger(total)
+        ) {
+            firstResult = null;
+
+            const error =
+                new Error('媒体请求范围异常');
+
+            fail(error);
+
+            if (config.fallback) {
+                return originalFetch(request);
+            }
+
+            throw error;
+        }
+
+        completed.set(
+            0,
+            firstResult.data
+        );
+
+        firstResult = null;
+
+        touch();
+
+        // ========================================================
+        // 创建流
+        // ========================================================
+
+        try {
+            if (
+                closed
+                || signal.aborted
+                || request.signal.aborted
+            ) {
+                throw terminalError
+                    || abortError();
+            }
+
+            const stream = new ReadableStream({
+                start(c) {
+                    streamController = c;
+
+                    if (closed) {
+                        try {
+                            c.error(
+                                terminalError
+                                || abortError()
+                            );
+                        } catch {}
+
+                        return;
+                    }
+
+                    pump();
+                },
+
+                pull() {
+                    if (closed) return;
+
+                    /*
+                     * pull 表示消费者需要更多数据。
+                     * 不使用定时器轮询。
+                     */
+                    releaseConsumedQueue();
+
+                    pump();
+
+                    scheduler.wake();
+                },
+
+                cancel(reason) {
+                    if (!closed) {
+                        terminate(
+                            'cancel',
+                            reason || abortError()
+                        );
+                    }
+                }
+            }, {
+                highWaterMark: 1
+            });
+
+            if (
+                closed
+                && terminalError
+            ) {
+                throw terminalError;
+            }
+
+            return new Response(stream, {
+                status: 206,
+                statusText: 'Partial Content',
+
+                headers: {
+                    'Content-Type': type,
+
+                    'Content-Length':
+                        String(range.size),
+
+                    'Content-Range':
+                        `bytes ${range.start}-${range.end}/${total}`,
+
+                    'Accept-Ranges': 'bytes'
+                }
+            });
+        } catch (error) {
+            if (!closed) {
+                fail(error);
+            }
+
+            if (
+                request.signal.aborted
+                || pageStopped
+            ) {
+                throw request.signal.reason
+                    || error;
+            }
+
+            if (config.fallback) {
+                return originalFetch(request);
+            }
+
+            throw error;
+        }
+    }
+
+    // ============================================================
+    // 17. 请求接管
+    // ============================================================
+
+    function installHooks() {
+        window.fetch = function (input, init) {
+            let raw;
+
+            try {
+                raw = input instanceof Request
+                    ? input.url
+                    : String(input);
+            } catch {
+                return nativeFetch(
+                    input,
+                    init
+                );
+            }
+
+            if (!mediaURL(raw)) {
+                return nativeFetch(
+                    input,
+                    init
+                );
+            }
+
+            rememberMedia(raw);
+
+            if (
+                config.mode === 'original'
+                || pageStopped
+            ) {
+                return nativeFetch(
+                    input,
+                    init
+                );
+            }
+
+            /*
+             * 不对原始非 GET Request 创建副本，
+             * 避免影响已有请求体。
+             */
+            if (
+                input instanceof Request
+                && String(
+                    init?.method || input.method
+                ).toUpperCase() !== 'GET'
+            ) {
+                return nativeFetch(
+                    input,
+                    init
+                );
+            }
+
+            let request;
+
+            try {
+                request = new Request(
+                    input,
+                    init
+                );
+            } catch {
+                return nativeFetch(
+                    input,
+                    init
+                );
+            }
+
+            if (
+                request.method !== 'GET'
+                || request.mode === 'no-cors'
+                || request.headers.has(
+                    'authorization'
+                )
+                || request.headers.has(
+                    'if-range'
+                )
+            ) {
+                return nativeFetch(request);
+            }
+
+            if (request.signal.aborted) {
+                return Promise.reject(
+                    request.signal.reason
+                    || abortError()
+                );
+            }
+
+            /*
+             * 强制指定 CDN：
+             * 始终普通下载。
+             */
+            if (config.mode === 'direct') {
+                return directFetch(request);
+            }
+
+            /*
+             * 启动保护：
+             * 保留 CDN 替换，但不拆分媒体请求。
+             */
+            if (
+                startupProtected()
+                || !supportsStreams
+                || activeStreams.size
+                    >= PROTECTION.MAX_STREAMS
+            ) {
+                return directFetch(request);
+            }
+
+            const range = parseRange(
+                request.headers.get('range')
+            );
+
+            /*
+             * 无明确结束位置的请求、
+             * 小请求和异常大请求不拆分。
+             */
+            if (
+                !range
+                || range.size
+                    <= config.firstSize * KB
+                || range.size
+                    > PROTECTION.MAX_RANGE
+            ) {
+                return directFetch(request);
+            }
+
+            return parallelFetch(
+                request,
+                range
+            );
+        };
+
+        /*
+         * XHR 保留原生生命周期。
+         * 仅进行 CDN 域名替换。
+         */
+
+        XMLHttpRequest.prototype.open = function (
+            method,
+            url,
+            ...args
+        ) {
+            let targetURL = url;
+
+            if (
+                !pageStopped
+                && config.mode !== 'original'
+                && String(method).toUpperCase()
+                    === 'GET'
+                && mediaURL(url)
+            ) {
+                rememberMedia(url);
+
+                const id = primaryNode();
+
+                try {
+                    targetURL = rewriteURL(
+                        url,
+                        id
+                    );
+
+                    state.current = nodeName(id);
+                } catch {
+                    targetURL = url;
+                }
+            }
+
+            /*
+             * 原生 open 只调用一次，
+             * 避免原生 open 抛错后重复调用。
+             */
+            return xhrOpen.call(
+                this,
+                method,
+                targetURL,
+                ...args
+            );
+        };
+    }
+
+    // 原始模式不安装任何请求 Hook
+    if (config.mode !== 'original') {
+        installHooks();
+    }
+
+    // ============================================================
+    // 18. 页面退出和生命周期清理
+    // ============================================================
+
+    function cleanupPage() {
+        if (pageStopped) return;
+
+        pageStopped = true;
+
+        stopStatsTimer();
+
+        const reason =
+            abortError('Page closed');
+
+        /*
+         * 取消测速任务
+         */
+        safeAbort(
+            state.testController,
+            reason
+        );
+
+        /*
+         * 停止所有自定义媒体流
+         */
+        for (const job of [
+            ...activeStreams
+        ]) {
+            try {
+                job.fail(reason);
+            } catch {
+                // 避免一个异常影响其他任务
+            }
+        }
+
+        /*
+         * 停止脚本持有的网络请求
+         */
+        for (const task of [
+            ...activeRequests
+        ]) {
+            try {
+                task.abort(reason);
+                task.finish();
+            } catch {
+                // 忽略已经结束的请求
+            }
+        }
+
+        /*
+         * 取消使用合并信号的普通 CDN 请求。
+         */
+        safeAbort(
+            pageController,
+            reason
+        );
+
+        state.testing = false;
+        state.testController = null;
+        state.speed = 0;
+
+        /*
+         * 在途内存预算由下载任务 finally 释放。
+         * 不在这里强制清零，避免重复释放。
+         */
+    }
+
+    function restorePage(event) {
+        /*
+         * 浏览器从 BFCache 恢复时重新创建页面信号。
+         */
+        if (
+            !event.persisted
+            || !pageStopped
+        ) {
+            return;
+        }
+
+        pageController = new AbortController();
+
+        pageStopped = false;
+
+        startupTime = performance.now();
+
+        state.parallel = config.adaptive
+            ? config.minParallel
+            : config.maxParallel;
+
+        previousBytes = state.downloaded;
+        previousSpeed = 0;
+        previousFailures = state.failures;
+
+        sampleTime = performance.now();
+
+        startStatsTimer();
+
+        scheduler.wake();
+
+        updateStats();
+    }
+
+    window.addEventListener(
+        'pagehide',
+        cleanupPage,
+        { capture: true }
+    );
+
+    window.addEventListener(
+        'pageshow',
+        restorePage,
+        { capture: true }
+    );
+
+    // ============================================================
+    // 19. 设置面板
+    // ============================================================
+
+    let root;
+    let panel;
+
+    const $ = id => root?.getElementById(id);
+
+    function createUI() {
+        if (
+            root
+            || !document.documentElement
+        ) {
+            return;
+        }
+
+        const host =
+            document.createElement('div');
+
+        host.id = 'bili-cdn-manager-host';
+
+        document.documentElement.appendChild(
+            host
+        );
+
+        root = host.attachShadow({
+            mode: 'open'
+        });
+
+        root.innerHTML = `
+        <style>
+            :host {
+                all: initial;
+                font-family: Arial,
+                    "Microsoft YaHei", sans-serif;
+                font-size: 13px;
+                color: #e8edf5;
+            }
+
+            * {
+                box-sizing: border-box;
+            }
+
+            #entry {
+                position: fixed;
+                right: 12px;
+                top: 42%;
+                z-index: 2147483646;
+                background: #00aeec;
+                color: #fff;
+                border: 0;
+                padding: 11px 9px;
+                border-radius: 9px;
+                cursor: pointer;
+                box-shadow: 0 3px 16px #0004;
+                font-weight: bold;
+            }
+
+            #panel {
+                display: none;
+                position: fixed;
+                right: 18px;
+                top: 5vh;
+                width: 470px;
+                max-width: 95vw;
+                max-height: 90vh;
+                overflow-y: auto;
+                z-index: 2147483647;
+                background: #151a24;
+                border: 1px solid #354153;
+                border-radius: 14px;
+                padding: 16px;
+                box-shadow: 0 10px 40px #0008;
+            }
+
+            #panel.show {
+                display: block;
+            }
+
+            .title {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                font-size: 17px;
+                font-weight: bold;
+                margin-bottom: 14px;
+            }
+
+            .section {
+                border-top: 1px solid #303948;
+                margin-top: 13px;
+                padding-top: 13px;
+            }
+
+            .row {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 8px;
+                margin: 8px 0;
+            }
+
+            .grid {
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                gap: 8px;
+            }
+
+            .grid label {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 5px;
+            }
+
+            input, select {
+                background: #202a39;
+                border: 1px solid #39475c;
+                color: #e8edf5;
+                border-radius: 6px;
+                padding: 7px;
+                outline: none;
+            }
+
+            input:focus, select:focus {
+                border-color: #00aeec;
+            }
+
+            input[type=number] {
+                width: 78px;
+            }
+
+            input[type=checkbox] {
+                accent-color: #00aeec;
+                cursor: pointer;
+            }
+
+            select {
+                width: 250px;
+                max-width: 65%;
+            }
+
+            button {
+                background: #28374b;
+                border: 0;
+                border-radius: 6px;
+                padding: 8px 10px;
+                color: #fff;
+                cursor: pointer;
+            }
+
+            button:hover {
+                background: #3a526f;
+            }
+
+            .primary {
+                background: #00a1d6;
+            }
+
+            .danger {
+                background: #9c3c4b;
+            }
+
+            .actions {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin: 10px 0;
+            }
+
+            .hint {
+                color: #9baac0;
+                font-size: 12px;
+                line-height: 1.7;
+            }
+
+            .table {
+                max-height: 290px;
+                overflow: auto;
+            }
+
+            table {
+                width: 100%;
+                border-collapse: collapse;
+                font-size: 12px;
+            }
+
+            td, th {
+                text-align: left;
+                padding: 8px 4px;
+                border-bottom: 1px solid #293445;
+                white-space: nowrap;
+            }
+
+            th {
+                position: sticky;
+                top: 0;
+                background: #202a39;
+            }
+
+            .ok {
+                color: #52d79a;
+            }
+
+            .bad {
+                color: #ff7583;
+            }
+
+            .wait {
+                color: #94a3b8;
+            }
+
+            .testing {
+                color: #ffd166;
+            }
+
+            #stats {
+                background: #0e1420;
+                border-radius: 8px;
+                padding: 12px;
+                line-height: 1.9;
+                white-space: pre-line;
+                color: #60d9ff;
+                font-family: Consolas, monospace;
+            }
+
+            #memoryBar {
+                height: 5px;
+                background: #303948;
+                border-radius: 6px;
+                overflow: hidden;
+                margin-top: 9px;
+            }
+
+            #memoryFill {
+                height: 100%;
+                width: 0%;
+                background: #00aeec;
+                transition: width .3s;
+            }
+
+            .nodeName {
+                max-width: 125px;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+
+            .custom-input {
+                display: flex;
+                gap: 6px;
+                margin-top: 9px;
+            }
+
+            .custom-input input {
+                min-width: 0;
+                flex: 1;
+            }
+
+            ::-webkit-scrollbar {
+                width: 6px;
+                height: 6px;
+            }
+
+            ::-webkit-scrollbar-thumb {
+                background: #40506a;
+                border-radius: 3px;
+            }
+        </style>
+
+        <button id="entry">CDN</button>
+
+        <div id="panel">
+
+            <div class="title">
+                <span>Bilibili CDN Manager</span>
+                <button id="close">✕</button>
+            </div>
+
+            <div class="row">
+                <span>工作模式</span>
+
+                <select id="mode">
+                    <option value="original">
+                        原始 CDN（默认）
+                    </option>
+
+                    <option value="direct">
+                        强制指定 CDN
+                    </option>
+
+                    <option value="single">
+                        单节点并行分片
+                    </option>
+
+                    <option value="multi">
+                        多节点混合并行
+                    </option>
+
+                    <option value="auto">
+                        自动择优并行
+                    </option>
+                </select>
+            </div>
+
+            <div class="row">
+                <span>主服务器</span>
+                <select id="main"></select>
+            </div>
+
+            <div class="hint">
+                多节点模式下，主服务器负责首分片，
+                后续分片由勾选的节点按速度和负载动态分配。
+            </div>
+
+            <div class="section grid">
+
+                <label>
+                    测速时间(s)
+                    <input id="testSeconds" type="number"
+                        min="1" max="30">
+                </label>
+
+                <label>
+                    超时(ms)
+                    <input id="timeout" type="number"
+                        min="1000" max="30000">
+                </label>
+
+                <label>
+                    首分片(KB)
+                    <input id="firstSize" type="number"
+                        min="16" max="4096">
+                </label>
+
+                <label>
+                    分片(KB)
+                    <input id="chunkSize" type="number"
+                        min="64" max="8192">
+                </label>
+
+                <label>
+                    最小并发
+                    <input id="minParallel" type="number"
+                        min="1" max="16">
+                </label>
+
+                <label>
+                    最大并发
+                    <input id="maxParallel" type="number"
+                        min="1" max="16">
+                </label>
+
+                <label>
+                    内存(MB)
+                    <input id="memory" type="number"
+                        min="8" max="512">
+                </label>
+
+            </div>
+
+            <div class="section grid">
+
+                <label>
+                    <span>小首分片</span>
+                    <input id="smallFirst" type="checkbox">
+                </label>
+
+                <label>
+                    <span>自适应并发</span>
+                    <input id="adaptive" type="checkbox">
+                </label>
+
+                <label>
+                    <span>故障切换</span>
+                    <input id="failover" type="checkbox">
+                </label>
+
+                <label>
+                    <span>原始CDN兜底</span>
+                    <input id="fallback" type="checkbox">
+                </label>
+
+            </div>
+
+            <div class="section">
+
+                <b>分片服务器与节点测速</b>
+
+                <div class="actions">
+                    <button id="testAll"
+                        class="primary">全部测速</button>
+                    <button id="testSelected">
+                        选中测速
+                    </button>
+                    <button id="stop"
+                        class="danger">停止</button>
+                    <button id="selectAll">全选</button>
+                    <button id="selectNone">清空</button>
+                    <button id="selectGood">
+                        选择可用
+                    </button>
+                </div>
+
+                <div class="table">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>选</th>
+                                <th>服务器</th>
+                                <th>首字节</th>
+                                <th>下载速度</th>
+                                <th>状态</th>
+                            </tr>
+                        </thead>
+
+                        <tbody id="nodes"></tbody>
+                    </table>
+                </div>
+
+                <div class="custom-input">
+                    <input id="customHost"
+                        placeholder="CDN域名[:端口]">
+
+                    <input id="customName"
+                        placeholder="节点名称">
+
+                    <button id="addNode">添加</button>
+                </div>
+
+                <div class="hint">
+                    自定义节点仅支持 bilivideo.com、
+                    bilivideo.cn 和 mountaintoys.cn 媒体域名。
+                    测速使用实际媒体请求，每节点最多读取约16MB。
+                </div>
+
+            </div>
+
+            <div class="section">
+
+                <div id="stats"></div>
+
+                <div id="memoryBar">
+                    <div id="memoryFill"></div>
+                </div>
+
+            </div>
+
+            <div class="section actions">
+
+                <button id="save"
+                    class="primary">保存并刷新</button>
+
+                <button id="reset">恢复默认</button>
+
+                <button id="original">
+                    恢复原始CDN
+                </button>
+
+            </div>
+
+            <div class="hint">
+                原始模式不安装请求拦截器。
+                修改工作模式后需要刷新页面。
+            </div>
+
+        </div>
+        `;
+
+        panel = $('panel');
+
+        $('entry').onclick = () => {
+            panel.classList.toggle('show');
+
+            updateStats();
+        };
+
+        $('close').onclick = () => {
+            panel.classList.remove('show');
+        };
+
+        $('testAll').onclick = () => {
+            readTestSettings();
+
+            runTests(false).catch(error => {
+                console.warn(
+                    '[Bili CDN] 测速异常',
+                    error
+                );
+            });
+        };
+
+        $('testSelected').onclick = () => {
+            readTestSettings();
+            readSelected();
+
+            runTests(true).catch(error => {
+                console.warn(
+                    '[Bili CDN] 测速异常',
+                    error
+                );
+            });
+        };
+
+        $('stop').onclick = () => {
+            safeAbort(
+                state.testController,
+                abortError('停止测速')
+            );
+        };
+
+        $('selectAll').onclick = () => {
+            root.querySelectorAll(
+                '.node-check'
+            ).forEach(e => {
+                e.checked = true;
+            });
+
+            readSelected();
+        };
+
+        $('selectNone').onclick = () => {
+            root.querySelectorAll(
+                '.node-check'
+            ).forEach(e => {
+                e.checked = false;
+            });
+
+            readSelected();
+        };
+
+        $('selectGood').onclick = () => {
+            root.querySelectorAll(
+                '.node-check'
+            ).forEach(e => {
+                e.checked = !!state.results.get(
+                    e.value
+                )?.usable;
+            });
+
+            readSelected();
+        };
+
+        $('save').onclick = () => {
+            readSettings();
+
+            const results = [
+                ...state.results.entries()
+            ].filter(
+                ([, r]) => r.usable
+            ).map(([id, r]) => [
+                id,
+                {
+                    usable: true,
+                    speed: r.speed,
+                    ttfb: r.ttfb,
+                    time: Date.now()
+                }
+            ]);
+
+            localStorage.setItem(
+                KEY + '_SPEED',
+                JSON.stringify(results)
+            );
+
+            saveConfig();
+
+            location.reload();
+        };
+
+        $('reset').onclick = () => {
+            localStorage.removeItem(KEY);
+
+            localStorage.removeItem(
+                KEY + '_SPEED'
+            );
+
+            location.reload();
+        };
+
+        $('original').onclick = () => {
+            config.mode = 'original';
+
+            saveConfig();
+
+            location.reload();
+        };
+
+        $('addNode').onclick = () => {
+            const id =
+                $('customHost').value.trim();
+
+            const name =
+                $('customName').value.trim();
+
+            if (!id || !name) {
+                alert('请输入域名和名称');
+                return;
+            }
+
+            try {
+                parseTarget(id);
+            } catch {
+                alert('域名或端口无效');
+                return;
+            }
+
+            if (
+                allNodes().some(
+                    n => n[0] === id
+                )
+            ) {
+                alert('该节点已经存在');
+                return;
+            }
+
+            config.custom.push([
+                id,
+                name
+            ]);
+
+            $('customHost').value = '';
+            $('customName').value = '';
+
+            renderMain();
+            renderNodes();
+        };
+
+        // 所有事件绑定完成后再初始化配置
+        try {
+            fillSettings();
+        } catch (error) {
+            console.error(
+                '[Bili CDN] 配置初始化失败',
+                error
+            );
+        }
+
+        // 独立初始化节点列表
+        try {
+            renderNodes();
+
+            console.info(
+                '[Bili CDN] 节点加载完成',
+                allNodes().length
+            );
+        } catch (error) {
+            console.error(
+                '[Bili CDN] 节点渲染失败',
+                error
+            );
+
+            const tbody = $('nodes');
+
+            if (tbody) {
+                const tr = document.createElement('tr');
+                const td = document.createElement('td');
+
+                td.colSpan = 5;
+                td.style.color = '#ff7583';
+                td.style.whiteSpace = 'normal';
+
+                td.textContent =
+                    '节点加载失败：' + error.message;
+
+                tr.appendChild(td);
+                tbody.replaceChildren(tr);
+            }
+        }
+
+        try {
+            updateStats();
+        } catch (error) {
+            console.error(
+                '[Bili CDN] 状态初始化失败',
+                error
+            );
+        }
+    }
+
+    // ============================================================
+    // 20. UI 配置及节点表格
+    // ============================================================
+
+    function renderMain() {
+        const select = $('main');
+
+        const current =
+            select.value || config.main;
+
+        select.replaceChildren();
+
+        for (const [id, name] of allNodes()) {
+            const option =
+                document.createElement('option');
+
+            option.value = id;
+            option.textContent = name;
+
+            select.appendChild(option);
+        }
+
+        select.value = current;
+
+        if (!select.value) {
+            select.selectedIndex = 0;
+        }
+    }
+
+    function fillSettings() {
+        renderMain();
+
+        $('mode').value = config.mode;
+        $('main').value = config.main;
+
+        const numeric = [
+            'testSeconds',
+            'timeout',
+            'firstSize',
+            'chunkSize',
+            'minParallel',
+            'maxParallel',
+            'memory'
+        ];
+
+        for (const key of numeric) {
+            $(key).value = config[key];
+        }
+
+        for (const key of [
+            'smallFirst',
+            'adaptive',
+            'failover',
+            'fallback'
+        ]) {
+            $(key).checked = config[key];
+        }
+    }
+
+    function readTestSettings() {
+        config.testSeconds = safeInteger(
+            $('testSeconds').value,
+            1,
+            30,
+            defaults.testSeconds
+        );
+    }
+
+    function readSelected() {
+        config.selected = [
+            ...root.querySelectorAll(
+                '.node-check:checked'
+            )
+        ].map(x => x.value);
+    }
+
+    function readSettings() {
+        config.mode = $('mode').value;
+        config.main = $('main').value;
+
+        readSelected();
+        readTestSettings();
+
+        const fields = {
+            timeout: [1000, 30000],
+            firstSize: [16, 4096],
+            chunkSize: [64, 8192],
+            minParallel: [1, 16],
+            maxParallel: [1, 16],
+            memory: [8, 512]
+        };
+
+        for (const [key, limits] of Object.entries(
+            fields
+        )) {
+            config[key] = safeInteger(
+                $(key).value,
+                limits[0],
+                limits[1],
+                defaults[key]
+            );
+        }
+
+        config.minParallel = Math.min(
+            config.minParallel,
+            config.maxParallel
+        );
+
+        config.firstSize = Math.min(
+            config.firstSize,
+            config.chunkSize
+        );
+
+        for (const key of [
+            'smallFirst',
+            'adaptive',
+            'failover',
+            'fallback'
+        ]) {
+            config[key] = $(key).checked;
+        }
+
+        if (!config.selected.length) {
+            config.selected = [config.main];
+        }
+
+        config = normalizeConfig(config);
+    }
+
+    function renderNodes(sort = false) {
+        const tbody = $('nodes');
+
+        if (!tbody) return;
+
+        tbody.replaceChildren();
+
+        const list = allNodes();
+
+        if (sort) {
+            list.sort((a, b) => {
+                const sa =
+                    state.results.get(a[0])?.speed
+                    || 0;
+
+                const sb =
+                    state.results.get(b[0])?.speed
+                    || 0;
+
+                return sb - sa;
+            });
+        }
+
+        for (const [id, name] of list) {
+            const result = state.results.get(id);
+
+            const tr =
+                document.createElement('tr');
+
+            function cell(text = '') {
+                const td =
+                    document.createElement('td');
+
+                td.textContent = text;
+
+                tr.appendChild(td);
+
+                return td;
+            }
+
+            const checkbox =
+                document.createElement('input');
+
+            checkbox.type = 'checkbox';
+            checkbox.className = 'node-check';
+            checkbox.value = id;
+
+            checkbox.checked =
+                config.selected.includes(id);
+
+            checkbox.onchange = readSelected;
+
+            cell().appendChild(checkbox);
+
+            const nameCell = cell(name);
+
+            nameCell.title = id;
+            nameCell.className = 'nodeName';
+
+            if (
+                config.custom.some(
+                    n => n[0] === id
+                )
+            ) {
+                const remove =
+                    document.createElement('button');
+
+                remove.textContent = '×';
+                remove.style.padding = '1px 5px';
+                remove.style.marginLeft = '5px';
+
+                remove.onclick = () => {
+                    config.custom =
+                        config.custom.filter(
+                            n => n[0] !== id
+                        );
+
+                    config.selected =
+                        config.selected.filter(
+                            n => n !== id
+                        );
+
+                    renderMain();
+                    renderNodes();
+                };
+
+                nameCell.appendChild(remove);
+            }
+
+            cell(
+                result?.ttfb
+                    ? result.ttfb + ' ms'
+                    : '--'
+            );
+
+            cell(
+                result?.speed
+                    ? formatBytes(result.speed) + '/s'
+                    : '--'
+            );
+
+            const status = cell();
+
+            if (result?.testing) {
+                status.textContent = '测速中';
+                status.className = 'testing';
+            } else if (result?.usable) {
+                status.textContent = '可用';
+                status.className = 'ok';
+
+                status.title = result.bytes
+                    ? '已接收 '
+                        + formatBytes(result.bytes)
+                    : '历史测速结果';
+            } else if (result) {
+                status.textContent = '失败';
+                status.className = 'bad';
+                status.title = result.error || '';
+            } else {
+                status.textContent = '待测';
+                status.className = 'wait';
+            }
+
+            // 将创建好的节点行添加到表格
+            tbody.appendChild(tr);
+        }
+    }
+
+    function updateStats() {
+        if (!root || !$('stats')) return;
+
+        const modeText = {
+            original: '原始 CDN',
+            direct: '强制指定 CDN',
+            single: '单节点并行',
+            multi: '多节点混合并行',
+            auto: '自动择优'
+        };
+
+        $('stats').textContent = [
+            `工作模式：${modeText[config.mode]}`,
+            `最近节点：${state.current}`,
+            `分片速度：${formatBytes(state.speed)}/s`,
+            `累计分片：${formatBytes(state.downloaded)}`,
+            `活动并发：${state.active} / ${state.parallel}`,
+            `内存预算：${formatBytes(state.memory)} / ${config.memory} MB`,
+            `请求失败：${state.failures} 次`,
+            `故障切换：${state.switched} 次`,
+            `测速状态：${state.testing ? '正在测速' : '空闲'}`
+        ].join('\n');
+
+        const percent = Math.min(
+            100,
+            state.memory
+                / memoryPool.limit * 100
+        );
+
+        $('memoryFill').style.width =
+            percent + '%';
+
+        $('memoryFill').style.background =
+            percent > 85
+                ? '#ff7583'
+                : '#00aeec';
+    }
+
+    // ============================================================
+    // 21. 恢复最近一小时测速缓存
+    // ============================================================
+
+    try {
+        const old = JSON.parse(
+            localStorage.getItem(
+                KEY + '_SPEED'
+            ) || '[]'
+        );
+
+        const known = new Set(
+            allNodes().map(n => n[0])
+        );
+
+        if (Array.isArray(old)) {
+            for (const item of old) {
+                if (
+                    !Array.isArray(item)
+                    || item.length < 2
+                ) {
+                    continue;
+                }
+
+                const [id, result] = item;
+
+                if (
+                    !known.has(id)
+                    || !result
+                    || typeof result !== 'object'
+                ) {
+                    continue;
+                }
+
+                const age =
+                    Date.now() - Number(result.time);
+
+                if (
+                    result.usable
+                    && Number.isFinite(result.speed)
+                    && result.speed > 0
+                    && Number.isFinite(age)
+                    && age >= 0
+                    && age < 3600000
+                ) {
+                    state.results.set(id, result);
+                }
+            }
+        }
+    } catch {
+        // 忽略异常缓存
+    }
+
+    // ============================================================
+    // 22. 初始化
+    // ============================================================
+
+    startStatsTimer();
+
+function initializeUI() {
+    try {
+        createUI();
+
+        console.info(
+            '[Bili CDN] 设置面板初始化完成'
+        );
+    } catch (error) {
+        console.error(
+            '[Bili CDN] 设置面板初始化失败',
+            error
+        );
+    }
+}
+
+if (document.readyState === 'loading') {
+    document.addEventListener(
+        'DOMContentLoaded',
+        initializeUI,
+        { once: true }
+    );
+} else {
+    initializeUI();
+}
+
+})();
