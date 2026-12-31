@@ -1,0 +1,663 @@
+// ==UserScript==
+// @name         Bilibili 强制 CDN 替换 | MCDN/PCDN 优化
+// @namespace    bilibili.force.cdn
+// @version      1.0.0
+// @description  强制替换B站视频音频CDN，支持MCDN、PCDN、带端口CDN、自定义节点，低内存低占用
+// @author       CDN
+// @match        https://www.bilibili.com/*
+// @match        https://player.bilibili.com/*
+// @match        https://bangumi.bilibili.com/*
+// @match        https://m.bilibili.com/*
+// @run-at       document-start
+// @grant        none
+// @inject-into  page
+// @sandbox      raw
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // ==================== 节点配置 ====================
+
+    const nodes = [
+        ['upos-sz-mirrorali', '阿里云'],
+        ['upos-sz-mirroralib', '阿里云B'],
+        ['upos-sz-mirrorcos', '腾讯云'],
+        ['upos-sz-mirrorcosb', '腾讯云B'],
+        ['cn-bj-fx-01-05', '北京fix'],
+        ['cn-hbyc-ct-01-02', '湖北宜昌CT'],
+        ['upos-sz-mirrorhwb', '华为云B'],
+        ['cn-hbyc-ct-01-05', '湖北宜昌CT5'],
+        ['upos-sz-mirror08c', '08C'],
+        ['upos-sz-mirror08h', '08H'],
+        ['upos-sz-estgoss', '阿里云ESTG'],
+        ['upos-sz-estgcos', '腾讯云ESTG'],
+        ['cn-hbwh-fx-bcache-07', '湖北'],
+        ['cn-sccd-fx-01-06', '成都B'],
+        ['cn-sccd-fx-01-03', '成都'],
+        ['cn-sccd-ct-02-13', '成都CT'],
+        ['upos-sz-mirrorzos', 'ZOSCT']
+    ];
+
+    // ==================== 基础配置 ====================
+
+    const STORAGE_KEY = 'bili_force_cdn_v1';
+    const CUSTOM_KEY = 'bili_force_cdn_custom';
+    const DEFAULT_DOMAIN = '.bilivideo.com';
+
+    // 首次使用默认节点，留空表示不替换
+    const DEFAULT_NODE = 'upos-sz-mirrorali';
+
+    // 是否输出调试日志，正常使用建议关闭
+    const DEBUG = false;
+
+    // 防止重复注入
+    const INSTALL_KEY = Symbol.for('bili.force.cdn.installed');
+
+    if (window[INSTALL_KEY]) return;
+    window[INSTALL_KEY] = true;
+
+    // ==================== 存储管理 ====================
+
+    function readStorage(key, fallback = '') {
+        try {
+            return localStorage.getItem(key) ?? fallback;
+        } catch {
+            return fallback;
+        }
+    }
+
+    function saveStorage(key, value) {
+        try {
+            localStorage.setItem(key, value);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    let selectedNode = readStorage(STORAGE_KEY, DEFAULT_NODE);
+    let customNode = readStorage(CUSTOM_KEY);
+
+    // ==================== 域名处理 ====================
+
+    function normalizeHost(value) {
+        if (!value) return '';
+
+        value = value.trim().toLowerCase();
+
+        // 支持输入完整域名
+        value = value
+            .replace(/^https?:\/\//i, '')
+            .replace(/\/+$/, '');
+
+        // 支持仅输入节点前缀
+        if (!value.includes('.')) {
+            value += DEFAULT_DOMAIN;
+        }
+
+        // 仅允许B站相关CDN域名
+        const validHost =
+            /^(?:[a-z0-9-]+\.)+(?:bilivideo\.com|bilivideo\.cn|mountaintoys\.cn)$/i;
+
+        if (!validHost.test(value)) return '';
+
+        return value;
+    }
+
+    function getTargetHost() {
+        if (!selectedNode) return '';
+
+        if (selectedNode === 'custom') {
+            return normalizeHost(customNode);
+        }
+
+        return normalizeHost(selectedNode);
+    }
+
+    // 只在初始化和切换节点时计算一次
+    let targetHost = getTargetHost();
+
+    // ==================== 正则预编译 ====================
+
+    // 快速过滤非视频请求
+    const CDN_HINT =
+        /(?:bilivideo\.(?:com|cn)|mountaintoys\.cn)(?=[:/])/i;
+
+    // 匹配原始CDN地址，包含任意数字端口
+    const CDN_ORIGIN =
+        /^(?:https?:)?\/\/(?:[a-z0-9-]+\.)*(?:bilivideo\.(?:com|cn)|mountaintoys\.cn)(?::\d+)?(?=\/)/i;
+
+    // MCDN特殊路径
+    const RESOURCE_PREFIX =
+        /^\/v\d+\/resource(?=\/upgcxcode\/)/i;
+
+    // 视频音频资源
+    const MEDIA_PATH =
+        /(?:\/upgcxcode\/|\.(?:m4s|mp4|flv|m4a|aac|ts|m3u8)(?:$|[?#]))/i;
+
+    // ==================== 核心替换函数 ====================
+
+    function rewriteURL(url) {
+        // 未启用时直接返回
+        if (!targetHost) return url;
+
+        if (typeof url !== 'string') return url;
+
+        // 快速跳过普通请求
+        if (!CDN_HINT.test(url)) return url;
+
+        const match = CDN_ORIGIN.exec(url);
+
+        if (!match) return url;
+
+        const origin = match[0];
+
+        let path = url.slice(origin.length);
+
+        // 仅处理媒体资源，不影响其他接口
+        const separator = path.search(/[?#]/);
+        const pathname = separator === -1
+            ? path
+            : path.slice(0, separator);
+
+        if (!MEDIA_PATH.test(pathname)) return url;
+
+        // 去除MCDN特殊路径
+        // /v1/resource/upgcxcode/...
+        // => /upgcxcode/...
+        path = path.replace(RESOURCE_PREFIX, '');
+
+        // 重建完整地址，不继承任何原始端口
+        const result = 'https://' + targetHost + path;
+
+        if (DEBUG && result !== url) {
+            console.debug(
+                '[Bili CDN]',
+                origin,
+                '=>',
+                targetHost
+            );
+        }
+
+        return result;
+    }
+
+    // ==================== 拦截 Fetch ====================
+
+    const originalFetch = window.fetch;
+
+    if (typeof originalFetch === 'function') {
+        window.fetch = function (input, init) {
+            if (!targetHost) {
+                return Reflect.apply(
+                    originalFetch,
+                    this,
+                    arguments
+                );
+            }
+
+            try {
+                // 字符串URL
+                if (typeof input === 'string') {
+                    const newURL = rewriteURL(input);
+
+                    if (newURL !== input) {
+                        return Reflect.apply(
+                            originalFetch,
+                            this,
+                            [newURL, init]
+                        );
+                    }
+                }
+
+                // Request对象
+                else if (input instanceof Request) {
+                    const newURL = rewriteURL(input.url);
+
+                    if (newURL !== input.url) {
+                        const method = (
+                            init?.method || input.method
+                        ).toUpperCase();
+
+                        // 仅处理媒体读取请求
+                        if (method === 'GET' || method === 'HEAD') {
+                            const request = new Request(
+                                newURL,
+                                input
+                            );
+
+                            return Reflect.apply(
+                                originalFetch,
+                                this,
+                                [request, init]
+                            );
+                        }
+                    }
+                }
+
+                // URL对象
+                else if (input instanceof URL) {
+                    const newURL = rewriteURL(input.href);
+
+                    if (newURL !== input.href) {
+                        return Reflect.apply(
+                            originalFetch,
+                            this,
+                            [newURL, init]
+                        );
+                    }
+                }
+            } catch (err) {
+                if (DEBUG) {
+                    console.warn('[Bili CDN] Fetch:', err);
+                }
+            }
+
+            return Reflect.apply(
+                originalFetch,
+                this,
+                arguments
+            );
+        };
+    }
+
+    // ==================== 拦截 XMLHttpRequest ====================
+
+    const originalOpen = XMLHttpRequest.prototype.open;
+
+    XMLHttpRequest.prototype.open = function (method, url) {
+        if (
+            targetHost &&
+            typeof method === 'string' &&
+            /^(?:GET|HEAD)$/i.test(method)
+        ) {
+            try {
+                if (typeof url === 'string') {
+                    arguments[1] = rewriteURL(url);
+                } else if (url instanceof URL) {
+                    arguments[1] = rewriteURL(url.href);
+                }
+            } catch (err) {
+                if (DEBUG) {
+                    console.warn('[Bili CDN] XHR:', err);
+                }
+            }
+        }
+
+        return Reflect.apply(
+            originalOpen,
+            this,
+            arguments
+        );
+    };
+
+    // ==================== 拦截原生媒体 src ====================
+
+    function hookMediaSrc(prototype) {
+        const descriptor = Object.getOwnPropertyDescriptor(
+            prototype,
+            'src'
+        );
+
+        if (
+            !descriptor ||
+            !descriptor.set ||
+            !descriptor.configurable
+        ) {
+            return;
+        }
+
+        const originalSetter = descriptor.set;
+
+        Object.defineProperty(prototype, 'src', {
+            ...descriptor,
+
+            set(value) {
+                if (
+                    targetHost &&
+                    typeof value === 'string'
+                ) {
+                    value = rewriteURL(value);
+                }
+
+                return originalSetter.call(this, value);
+            }
+        });
+    }
+
+    try {
+        hookMediaSrc(HTMLMediaElement.prototype);
+        hookMediaSrc(HTMLSourceElement.prototype);
+    } catch (err) {
+        if (DEBUG) {
+            console.warn('[Bili CDN] Media:', err);
+        }
+    }
+
+    // ==================== 节点切换 ====================
+
+    function changeNode(value) {
+        if (value === 'custom') {
+            const input = prompt(
+                '请输入自定义 CDN 节点：\n\n' +
+                '支持节点前缀：\n' +
+                'upos-sz-mirrorali\n\n' +
+                '支持完整域名：\n' +
+                'upos-sz-mirrorali.bilivideo.com',
+                customNode || ''
+            );
+
+            if (input === null) return false;
+
+            const host = normalizeHost(input);
+
+            if (!host) {
+                alert(
+                    'CDN 域名格式不正确！\n\n' +
+                    '请使用 bilivideo.com、bilivideo.cn ' +
+                    '或 mountaintoys.cn 下的节点域名。'
+                );
+
+                return false;
+            }
+
+            customNode = host;
+            saveStorage(CUSTOM_KEY, customNode);
+        }
+
+        selectedNode = value;
+        targetHost = getTargetHost();
+
+        if (!saveStorage(STORAGE_KEY, value)) {
+            alert('节点已临时切换，但浏览器禁止保存设置。');
+            return true;
+        }
+
+        if (
+            confirm(
+                'CDN 已切换为：\n\n' +
+                (targetHost || '默认 CDN') +
+                '\n\n新的媒体请求会立即生效。' +
+                '\n是否刷新页面，重新加载当前视频？'
+            )
+        ) {
+            location.reload();
+        }
+
+        return true;
+    }
+
+    // ==================== 悬浮选择器 ====================
+
+    function createUI() {
+        // iframe内执行替换，但不重复显示UI
+        if (window.top !== window.self) return;
+
+        if (!document.body) return;
+
+        if (document.getElementById('bili-cdn-switcher')) {
+            return;
+        }
+
+        const container = document.createElement('div');
+        container.id = 'bili-cdn-switcher';
+
+        container.style.cssText = `
+            all: initial;
+            position: fixed;
+            right: 12px;
+            bottom: 125px;
+            z-index: 2147483646;
+        `;
+
+        // 使用Shadow DOM隔离页面CSS
+        const shadow = container.attachShadow({
+            mode: 'closed'
+        });
+
+        shadow.innerHTML = `
+            <style>
+                * {
+                    box-sizing: border-box;
+                    font-family:
+                        -apple-system,
+                        BlinkMacSystemFont,
+                        "Microsoft YaHei",
+                        sans-serif;
+                }
+
+                .wrap {
+                    display: flex;
+                    flex-direction: column;
+                    align-items: flex-end;
+                    gap: 8px;
+                }
+
+                .button {
+                    height: 36px;
+                    min-width: 48px;
+                    padding: 0 12px;
+                    border: none;
+                    border-radius: 10px;
+                    cursor: pointer;
+                    background: #00aeec;
+                    color: white;
+                    font-size: 13px;
+                    font-weight: 600;
+                    box-shadow: 0 2px 10px #0002;
+                    opacity: .8;
+                    transition: opacity .15s;
+                }
+
+                .button:hover {
+                    opacity: 1;
+                }
+
+                .button.disabled {
+                    background: #777;
+                }
+
+                .panel {
+                    width: 230px;
+                    padding: 14px;
+                    border-radius: 12px;
+                    background: #fff;
+                    color: #18191c;
+                    box-shadow: 0 4px 24px #0003;
+                    border: 1px solid #e3e5e7;
+                }
+
+                .panel[hidden] {
+                    display: none;
+                }
+
+                .title {
+                    font-size: 15px;
+                    font-weight: bold;
+                    margin-bottom: 12px;
+                }
+
+                select {
+                    width: 100%;
+                    height: 34px;
+                    border: 1px solid #d6d9dc;
+                    border-radius: 6px;
+                    padding: 0 8px;
+                    background: #fff;
+                    color: #18191c;
+                    font-size: 13px;
+                    cursor: pointer;
+                    outline: none;
+                }
+
+                select:focus {
+                    border-color: #00aeec;
+                }
+
+                .label {
+                    margin-top: 12px;
+                    color: #888;
+                    font-size: 12px;
+                }
+
+                .host {
+                    margin-top: 5px;
+                    font-size: 12px;
+                    color: #00aeec;
+                    overflow-wrap: anywhere;
+                    line-height: 1.6;
+                }
+
+                .actions {
+                    display: flex;
+                    gap: 6px;
+                    margin-top: 12px;
+                }
+
+                .action {
+                    flex: 1;
+                    border: none;
+                    border-radius: 6px;
+                    padding: 7px 4px;
+                    cursor: pointer;
+                    font-size: 12px;
+                    background: #f1f2f3;
+                    color: #333;
+                }
+
+                .action:hover {
+                    background: #e3e5e7;
+                }
+
+                .refresh {
+                    background: #00aeec;
+                    color: #fff;
+                }
+
+                .refresh:hover {
+                    background: #009fd8;
+                }
+
+                @media (prefers-color-scheme: dark) {
+                    .panel {
+                        background: #242628;
+                        color: #eee;
+                        border-color: #444;
+                    }
+
+                    select {
+                        background: #333;
+                        color: #eee;
+                        border-color: #555;
+                    }
+
+                    .action:not(.refresh) {
+                        background: #444;
+                        color: #eee;
+                    }
+                }
+            </style>
+
+            <div class="wrap">
+                <div class="panel" hidden>
+                    <div class="title">Bilibili CDN 切换</div>
+
+                    <select></select>
+
+                    <div class="label">当前目标节点</div>
+
+                    <div class="host"></div>
+
+                    <div class="actions">
+                        <button class="action custom">
+                            自定义
+                        </button>
+
+                        <button class="action refresh">
+                            刷新页面
+                        </button>
+                    </div>
+                </div>
+
+                <button class="button">CDN</button>
+            </div>
+        `;
+
+        const panel = shadow.querySelector('.panel');
+        const button = shadow.querySelector('.button');
+        const select = shadow.querySelector('select');
+        const hostText = shadow.querySelector('.host');
+        const customButton = shadow.querySelector('.custom');
+        const refreshButton = shadow.querySelector('.refresh');
+
+        // 添加默认选项
+        select.add(new Option('关闭替换（默认 CDN）', ''));
+
+        // 添加内置节点
+        for (const [host, name] of nodes) {
+            select.add(new Option(name, host));
+        }
+
+        select.add(new Option('自定义 CDN...', 'custom'));
+
+        function updateUI() {
+            select.value = selectedNode;
+
+            hostText.textContent =
+                targetHost || '使用 B 站默认分配节点';
+
+            button.classList.toggle(
+                'disabled',
+                !targetHost
+            );
+
+            const current = nodes.find(
+                item => item[0] === selectedNode
+            );
+
+            button.textContent = !targetHost
+                ? 'CDN 关'
+                : current
+                    ? current[1]
+                    : '自定义';
+
+            button.title = targetHost || '默认 CDN';
+        }
+
+        button.addEventListener('click', () => {
+            panel.hidden = !panel.hidden;
+        });
+
+        select.addEventListener('change', () => {
+            changeNode(select.value);
+            updateUI();
+        });
+
+        customButton.addEventListener('click', () => {
+            changeNode('custom');
+            updateUI();
+        });
+
+        refreshButton.addEventListener('click', () => {
+            location.reload();
+        });
+
+        updateUI();
+
+        document.body.appendChild(container);
+    }
+
+    // ==================== 初始化 ====================
+
+    if (document.readyState === 'loading') {
+        document.addEventListener(
+            'DOMContentLoaded',
+            createUI,
+            { once: true }
+        );
+    } else {
+        createUI();
+    }
+
+})();
